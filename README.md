@@ -23,7 +23,7 @@ Everything runs on one computer and stores data in local JSON files. There is no
 - Demo student ID sign-in (no password; IDs are checked against `fixtures/students.json`)
 - Menu, search, categories, item detail, and cart
 - Cash checkout: orders appear as pending at the billing counter and reach kitchens after payment
-- Live order status polling with an estimated ready time; the Orders tab shows every order placed that calendar day and starts fresh (empty) on the next day
+- Live order status polling with an estimated ready time; the Orders tab shows every order placed that calendar day, starts fresh (empty) on the next day, and can be filtered by status (Pending, Preparing, Ready, Collected)
 - Pickup QR scanner using the phone camera to collect an order
 - Transaction history with Today, 7 days, 30 days, All time, and custom date ranges
 - Display mode (System / Light / Dark) that is remembered on the device across restarts

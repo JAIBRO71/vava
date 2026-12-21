@@ -52,6 +52,13 @@ function readyEstimate(order: Order) {
   }
   return order.estimatedMinutes ? '~' + order.estimatedMinutes + ' min after payment' : '';
 }
+type OrderFilter = 'all' | 'pending' | 'preparing' | 'ready' | 'collected';
+const orderFilters: [OrderFilter, string][] = [['all', 'All'], ['pending', 'Pending'], ['preparing', 'Preparing'], ['ready', 'Ready'], ['collected', 'Collected']];
+function matchesOrderFilter(order: Order, filter: OrderFilter) {
+  if (filter === 'all') return true;
+  if (filter === 'pending') return order.status === 'Awaiting payment';
+  return order.status.toLowerCase() === filter;
+}
 type ThemePack = { id: string; name: string; primary: string; accent: string };
 type BrandSettings = { name: string; theme: string; logo: string; mode?: 'light' | 'dark'; studentMode?: 'light' | 'dark'; packs?: ThemePack[] };
 const brandColors: Record<string, { forest: string; accent: string; bg: string }> = {
@@ -333,6 +340,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
   const [orders, setOrders] = useState<Order[]>([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [ordersError, setOrdersError] = useState('');
+  const [orderFilter, setOrderFilter] = useState<OrderFilter>('all');
   const [today, setToday] = useState(() => shiftDays(0));
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -413,7 +421,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
   }
   function switchStudent() {
     setStudent(null); setEntry(''); setLoginError(''); setCart({}); setOrders([]);
-    setOrdersLoading(false); setOrdersError('');
+    setOrdersLoading(false); setOrdersError(''); setOrderFilter('all');
     setPrefsStatus(''); setSpending(null); setSpendingError(''); setSpendingRange('today'); setShowAllSpending(false); setTab('menu');
   }
   async function pullRefresh() {
@@ -461,6 +469,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
     const timer = setInterval(() => refresh(false), 6000);
     return () => { active = false; clearInterval(timer); };
   }, [studentId, today, loadTodayOrders]);
+  const filteredOrders = useMemo(() => orders.filter(o => matchesOrderFilter(o, orderFilter)), [orders, orderFilter]);
   const shown = useMemo(() => menu.filter(i => (category === 'All' || i.category === category) && i.name.toLowerCase().includes(search.toLowerCase())), [menu, category, search]);
   const lines = menu.filter(i => (cart[i.id] || 0) > 0);
   const count = lines.reduce((n, i) => n + cart[i.id], 0);
@@ -484,7 +493,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
     setBusy(true);
     try {
       const order = await api<Order>('orders', 'POST', { studentId, items: lines.map(i => ({ id: i.id, quantity: cart[i.id] })) });
-      setOrders(o => [order, ...o.filter(existing => existing.id !== order.id)]); setCart({}); setTab('orders'); loadSpending();
+      setOrders(o => [order, ...o.filter(existing => existing.id !== order.id)]); setOrderFilter('all'); setCart({}); setTab('orders'); loadSpending();
     } catch (e) { Alert.alert('Order could not be placed', e instanceof Error ? e.message : 'Please try again.'); }
     finally { setBusy(false); }
   }
@@ -536,8 +545,19 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
         {orders.length > 0 ? ' · ' + orders.length + (orders.length === 1 ? ' order' : ' orders') + ' · ' + rupees(orders.reduce((n, o) => n + Number(o.total || 0), 0)) : ' · starts fresh each day'}
       </Text>
       {!!ordersError && <Text style={styles.error}>{ordersError}</Text>}
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+        {orderFilters.map(([key, label]) => {
+          const active = orderFilter === key;
+          const count = key === 'all' ? orders.length : orders.filter(o => matchesOrderFilter(o, key)).length;
+          return <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: active }} onPress={() => setOrderFilter(key)}
+            style={[styles.chip, active && styles.chipActive, active && { backgroundColor: colors.accent, borderColor: colors.accent }]}>
+            <Text style={[styles.chipText, active && styles.chipTextActive, active && { color: readableOn(colors.accent) }]}>{label}{count > 0 ? ' · ' + count : ''}</Text>
+          </Pressable>;
+        })}
+      </ScrollView>
       {!ordersLoading && !ordersError && !orders.length && <Text style={styles.sub}>No orders yet today. Add food from the menu to place one.</Text>}
-      {orders.map(o => <View key={o.id} style={styles.orderCard}><View style={styles.total}><Text style={styles.sectionTitle}>#{o.number}</Text><Text style={styles.status}>{o.status}</Text></View>
+      {!!orders.length && !filteredOrders.length && !ordersLoading && <Text style={styles.sub}>No {orderFilters.find(([key]) => key === orderFilter)?.[1].toLowerCase()} orders today.</Text>}
+      {filteredOrders.map(o => <View key={o.id} style={styles.orderCard}><View style={styles.total}><Text style={styles.sectionTitle}>#{o.number}</Text><Text style={styles.status}>{o.status}</Text></View>
         {!!o.createdAt && <Text style={styles.note}>Ordered at {clockTime(o.createdAt)}</Text>}
         {o.items.map(i => <Text key={i.id} style={styles.sub}>{i.quantity} × {i.name}</Text>)}
         <Text style={styles.price}>{rupees(o.total)} · {o.payment}</Text>
