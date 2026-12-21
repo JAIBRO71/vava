@@ -1,0 +1,76 @@
+---
+name: Campus Canteen Dev
+description: Run, test and debug the Campus Canteen project - Node backend on port 3001, canteen dashboard, and Expo Go student app on the phone. Use when starting servers, testing on Expo Go, checking phone connectivity, or modifying menu, orders, themes, preferences, or transactions.
+---
+
+# Campus Canteen Dev Runbook
+
+Project root: `D:\fsd project` (Windows PowerShell). The whole project is **offline / LAN-only** — there is no cloud deployment.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `server.mjs` | Node HTTP API + JSON store (`<dataDir>/canteen.json`) |
+| `public/app.js`, `public/index.html`, `public/styles.css` | Dashboard UI served at `/` |
+| `mobile/App.tsx` | Entire Expo student app (single big file, ~800 lines) |
+| `tests/operations.test.mjs` | Integration test (spawns server with temp data dir) |
+| `fixtures/students.json` | Demo IDs: `STU1024`, `STU1081`, `STU1036`, `STU1102` |
+| `data/phone-demo/` | Active demo data dir (gitignored) |
+
+## Start the backend (phone demo)
+
+```powershell
+$env:PORT='3001'; $env:HOST='0.0.0.0'; $env:CANTEEN_DATA_DIR='D:\fsd project\data\phone-demo'; node server.mjs
+```
+
+- Dashboard: http://localhost:3001/
+- Health check: `Invoke-WebRequest -UseBasicParsing http://localhost:3001/api/settings`
+- Default env values: `PORT=3000`, `HOST=127.0.0.1` (loopback only — phones cannot reach that).
+- **Restart the backend after editing `server.mjs`**, otherwise stale routes/validation return "Not found" or old behavior.
+
+## Start the student app (Expo Go)
+
+```powershell
+Set-Location "D:\fsd project\mobile"
+npx expo start --lan        # restart with -c after adding native packages
+```
+
+- `mobile/.env.local` holds `EXPO_PUBLIC_API_URL=http://10.0.0.128:3001` (the PC's current Wi-Fi IP; update it if Wi-Fi changes).
+- Expo Go: open `exp://<PC-LAN-IP>:8081` (manual URL entry) or scan the QR from the terminal.
+- Metro listens on 8081; backend on 3001. Check listeners if the app can't connect:
+  `Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -in 8081,3001 }`
+- Phone must be on the **same Wi-Fi** as the PC (guest Wi-Fi/AP isolation or VPN will block it).
+- If the phone can open `http://<PC-IP>:3001/api/settings` in Chrome but the app can't connect, restart Expo with `-c` so `.env.local` is reloaded.
+- Native package changes (e.g. `@react-native-async-storage/async-storage`) require restarting Metro + reloading the app; Fast Refresh is not enough.
+
+## Verify changes
+
+```powershell
+npm test                        # from repo root
+npx tsc --noEmit                # from mobile/
+```
+
+## API quick reference
+
+- `GET /api/settings`, `PUT /api/settings` (`name`, `theme`, `logo`, `dashboardMode`, `packs` — up to 8 custom packs `pack-*`, hex colours)
+- `GET/PUT /api/students/:id/preferences` — `{ mode: 'system'|'light'|'dark', reduceMotion }` only
+- `POST /api/demo-students/lookup` `{ studentId }`
+- `GET /api/orders`, `POST /api/orders`, `GET /api/orders/:id`, order payment/collect/kitchen actions
+- `GET /api/students/:id/orders?from=YYYY-MM-DD&to=YYYY-MM-DD` — spending history + summary
+- `GET /api/receipt-qr/:id` — SVG pickup QR
+
+## Invariants to preserve
+
+- Dashboard themes only come from settings; student app takes colours from settings and only chooses `mode`.
+- Dashboard mode (`dashboardMode`) is independent from student mode (`mode`). Student prefs never change settings.
+- Student device theme memory: AsyncStorage key `campus-canteen.device-prefs.v1`, loaded before first render, persisted on every setPrefs, not cleared by logout / Switch student ID. Server pref loads after login and updates device storage.
+- Settings spending card label is **"Transaction history"**.
+- No auth/passwords — student ID lookup is demo-only.
+
+## Gotchas
+
+- **PowerShell `.exe` quarantine:** files written as `.exe` by PowerShell (`Set-Content`, `.NET`) are immediately renamed `*.EXE.PSDrop.unk`. To install/copy a binary, use `cmd /c copy ...` instead.
+- **`opencode` CLI is not on PATH** on this PC (OpenCode runs as desktop app; global config is `C:\Users\JAY\.config\opencode\opencode.json`).
+- `mobile/.env*.local` and `data/` are gitignored; never commit them.
+- GitHub repo has an initial commit; keep commits focused and run checks before committing.

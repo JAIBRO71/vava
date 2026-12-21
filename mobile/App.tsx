@@ -3,6 +3,7 @@ import { AccessibilityInfo, ActivityIndicator, Alert, Animated, BackHandler, Eas
 import { StatusBar } from 'expo-status-bar';
 import { GlassView, isGlassEffectAPIAvailable, isLiquidGlassAvailable } from 'expo-glass-effect';
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 type MenuItem = { id: string; name: string; price: number; stock: number; category: string; kitchenId: number; image?: string };
 type Order = { id: string; number: number; studentId: string; total: number; payment: string; transactionId?: string; status: string; createdAt?: string; paidAt?: string; estimatedMinutes?: number; estimatedReadyAt?: string; items: (MenuItem & { quantity: number })[] };
@@ -26,6 +27,14 @@ function shortDate(value?: string) {
 type Tab = 'menu' | 'cart' | 'orders' | 'settings';
 type StudentPrefs = { mode: 'system' | 'light' | 'dark'; reduceMotion: boolean };
 const defaultStudentPrefs: StudentPrefs = { mode: 'system', reduceMotion: false };
+const DEVICE_PREFS_KEY = 'campus-canteen.device-prefs.v1';
+function normalizePrefs(value: unknown): StudentPrefs {
+  const raw = (value && typeof value === 'object' ? value : {}) as { mode?: unknown; reduceMotion?: unknown };
+  return {
+    mode: raw.mode === 'light' || raw.mode === 'dark' ? raw.mode : 'system',
+    reduceMotion: Boolean(raw.reduceMotion)
+  };
+}
 const API = process.env.EXPO_PUBLIC_API_URL || (Platform.OS === 'android' ? 'http://10.0.2.2:3000' : 'http://localhost:3000');
 const categories = ['All', 'Breakfast', 'Meals', 'Snacks', 'Drinks'];
 const emoji: Record<string, string> = { Breakfast: '🥘', Meals: '🍜', Snacks: '🥪', Drinks: '☕' };
@@ -249,8 +258,30 @@ function CartMotionBar({ count, total, reduced, glass, onPress }: { count: numbe
   </View></EnterAnimation>;
 }
 export default function App() {
+  const systemScheme = useColorScheme();
   const [brand, setBrand] = useState<BrandSettings>(defaultBrand);
-  const [prefs, setPrefs] = useState<StudentPrefs>(defaultStudentPrefs);
+  const [prefs, setPrefsState] = useState<StudentPrefs>(defaultStudentPrefs);
+  const [prefsLoaded, setPrefsLoaded] = useState(false);
+  const prefsRef = useRef(prefs);
+  const setPrefs = useCallback<React.Dispatch<React.SetStateAction<StudentPrefs>>>(value => {
+    const next = typeof value === 'function' ? (value as (current: StudentPrefs) => StudentPrefs)(prefsRef.current) : value;
+    prefsRef.current = next;
+    setPrefsState(next);
+    AsyncStorage.setItem(DEVICE_PREFS_KEY, JSON.stringify(next)).catch(() => {});
+  }, []);
+  useEffect(() => {
+    let active = true;
+    AsyncStorage.getItem(DEVICE_PREFS_KEY)
+      .then(raw => {
+        if (!active || !raw) return;
+        const next = normalizePrefs(JSON.parse(raw));
+        prefsRef.current = next;
+        setPrefsState(next);
+      })
+      .catch(() => {})
+      .finally(() => { if (active) setPrefsLoaded(true); });
+    return () => { active = false; };
+  }, []);
   const refreshBrand = useCallback(async () => {
     const value = await api<BrandSettings>('settings');
     setBrand(value);
@@ -263,6 +294,7 @@ export default function App() {
     return () => { active = false; clearInterval(timer); };
   }, []);
   const contextValue = useMemo(() => ({ brand, prefs }), [brand, prefs]);
+  if (!prefsLoaded) return <View style={{ flex: 1, backgroundColor: systemScheme === 'dark' ? '#16181c' : '#f5f6f1' }} />;
   return <BrandContext.Provider value={contextValue}><CampusApp prefs={prefs} setPrefs={setPrefs} refreshBrand={refreshBrand} /></BrandContext.Provider>;
 }
 function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; setPrefs: React.Dispatch<React.SetStateAction<StudentPrefs>>; refreshBrand: () => Promise<void> }) {
@@ -312,7 +344,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
   }
   useEffect(() => { loadMenu(); }, [loadMenu]);
   useEffect(() => {
-    if (!studentId) { setPrefs(defaultStudentPrefs); setPrefsStatus(''); return; }
+    if (!studentId) { setPrefsStatus(''); return; }
     let active = true;
     api<StudentPrefs>('students/' + encodeURIComponent(studentId) + '/preferences')
       .then(value => {
@@ -373,7 +405,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
   }
   function switchStudent() {
     setStudent(null); setEntry(''); setLoginError(''); setCart({}); setOrders([]);
-    setPrefs(defaultStudentPrefs); setPrefsStatus(''); setSpending(null); setSpendingError(''); setSpendingRange('today'); setShowAllSpending(false); setTab('menu');
+    setPrefsStatus(''); setSpending(null); setSpendingError(''); setSpendingRange('today'); setShowAllSpending(false); setTab('menu');
   }
   async function pullRefresh() {
     if (refreshing) return;
@@ -489,7 +521,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
 
       <View style={styles.orderCard}>
         <View style={styles.total}>
-          <Text style={styles.sectionTitle}>Transactions</Text>
+          <Text style={styles.sectionTitle}>Transaction history</Text>
           {spendingLoading && <ActivityIndicator size="small" color={mode === 'dark' ? colors.accent : colors.forest} />}
         </View>
         <Text style={styles.note}>Track how much you have spent in the canteen.</Text>
@@ -567,8 +599,8 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
         </View>
         <Text style={styles.note}>
           {prefs.mode === 'system'
-            ? 'Following your device appearance (' + (systemScheme === 'dark' ? 'Dark' : 'Light') + ').'
-            : 'Personal override for ' + studentId + '. Does not change the dashboard.'}
+            ? 'Following your device appearance (' + (systemScheme === 'dark' ? 'Dark' : 'Light') + '). Remembered on this device.'
+            : 'Personal override for ' + studentId + ', remembered on this device. Does not change the dashboard.'}
         </Text>
 
         <Text style={styles.note}>Color themes are managed by the canteen.</Text>
