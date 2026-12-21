@@ -27,6 +27,7 @@ npx tsc --noEmit
 - **Dashboard mode and student mode are independent.** Dashboard uses `dashboardMode`; student mode lives per student ID under `/api/students/:id/preferences`.
 - **Student app remembers the chosen display mode on the device** via AsyncStorage key `campus-canteen.device-prefs.v1`; it is loaded before first render and is NOT reset on logout / "Switch student ID". After login, server preferences load and sync back to the device.
 - **Student Settings spending card is named "Transaction history"** (not "Money spender" or "Transactions").
+- **Student Orders tab shows the whole current day's orders** (loaded from the server, status polled), and clears to a clean page when the calendar day changes. Older orders remain visible in Transaction history.
 - Orders show estimated ready time (`estimatedMinutes`, `estimatedReadyAt`) in both dashboard and phone.
 - Demo auth only: student ID is looked up in `fixtures/students.json`, no password. There is no API authentication.
 

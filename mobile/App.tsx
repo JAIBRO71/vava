@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AccessibilityInfo, ActivityIndicator, Alert, Animated, BackHandler, Easing, Image, KeyboardAvoidingView, Platform, Pressable, RefreshControl, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View, useColorScheme } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, Alert, Animated, AppState, BackHandler, Easing, Image, KeyboardAvoidingView, Platform, Pressable, RefreshControl, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View, useColorScheme } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { GlassView, isGlassEffectAPIAvailable, isLiquidGlassAvailable } from 'expo-glass-effect';
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
@@ -23,6 +23,11 @@ function shortDate(value?: string) {
   const d = new Date(value.length === 10 ? value + 'T00:00:00' : value);
   if (Number.isNaN(d.getTime())) return value;
   return d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+}
+function clockTime(value?: string) {
+  if (!value) return '';
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 type Tab = 'menu' | 'cart' | 'orders' | 'settings';
 type StudentPrefs = { mode: 'system' | 'light' | 'dark'; reduceMotion: boolean };
@@ -326,6 +331,9 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
   const lastMenuTap = useRef(0);
   const [cart, setCart] = useState<Record<string, number>>({});
   const [orders, setOrders] = useState<Order[]>([]);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [ordersError, setOrdersError] = useState('');
+  const [today, setToday] = useState(() => shiftDays(0));
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -405,6 +413,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
   }
   function switchStudent() {
     setStudent(null); setEntry(''); setLoginError(''); setCart({}); setOrders([]);
+    setOrdersLoading(false); setOrdersError('');
     setPrefsStatus(''); setSpending(null); setSpendingError(''); setSpendingRange('today'); setShowAllSpending(false); setTab('menu');
   }
   async function pullRefresh() {
@@ -412,8 +421,8 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
     setRefreshing(true);
     try {
       if (tab === 'orders') {
-        const updated = await Promise.all(orders.map(o => api<Order>('orders/' + o.id).catch(() => o)));
-        setOrders(updated);
+        try { setOrders(await loadTodayOrders(studentId, today)); setOrdersError(''); }
+        catch (e) { setOrdersError(e instanceof Error ? e.message : 'Could not load today\'s orders.'); }
       } else await loadMenu();
     } finally { setRefreshing(false); }
   }
@@ -423,13 +432,35 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
     return () => clearInterval(timer);
   }, [studentId, loadMenu]);
   useEffect(() => {
-    if (!orders.length) return;
-    const timer = setInterval(async () => {
-      const updated = await Promise.all(orders.map(o => api<Order>('orders/' + o.id).catch(() => o)));
-      setOrders(updated);
-    }, 6000);
-    return () => clearInterval(timer);
-  }, [orders.length]);
+    const syncDay = () => setToday(shiftDays(0));
+    const timer = setInterval(syncDay, 30000);
+    const subscription = AppState.addEventListener('change', state => { if (state === 'active') syncDay(); });
+    return () => { clearInterval(timer); subscription.remove(); };
+  }, []);
+  const loadTodayOrders = useCallback(async (id: string, day: string) => {
+    const data = await api<SpendingData>('students/' + encodeURIComponent(id) + '/orders?from=' + day + '&to=' + day);
+    return data.orders;
+  }, []);
+  useEffect(() => {
+    if (!studentId) { setOrders([]); setOrdersError(''); setOrdersLoading(false); return; }
+    let active = true;
+    setOrders([]);
+    setOrdersError('');
+    const refresh = async (showSpinner: boolean) => {
+      if (showSpinner) setOrdersLoading(true);
+      try {
+        const list = await loadTodayOrders(studentId, today);
+        if (active) { setOrders(list); setOrdersError(''); }
+      } catch (e) {
+        if (active) setOrdersError(e instanceof Error ? e.message : 'Could not load today\'s orders.');
+      } finally {
+        if (active && showSpinner) setOrdersLoading(false);
+      }
+    };
+    refresh(true);
+    const timer = setInterval(() => refresh(false), 6000);
+    return () => { active = false; clearInterval(timer); };
+  }, [studentId, today, loadTodayOrders]);
   const shown = useMemo(() => menu.filter(i => (category === 'All' || i.category === category) && i.name.toLowerCase().includes(search.toLowerCase())), [menu, category, search]);
   const lines = menu.filter(i => (cart[i.id] || 0) > 0);
   const count = lines.reduce((n, i) => n + cart[i.id], 0);
@@ -453,7 +484,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
     setBusy(true);
     try {
       const order = await api<Order>('orders', 'POST', { studentId, items: lines.map(i => ({ id: i.id, quantity: cart[i.id] })) });
-      setOrders(o => [order, ...o]); setCart({}); setTab('orders'); loadSpending();
+      setOrders(o => [order, ...o.filter(existing => existing.id !== order.id)]); setCart({}); setTab('orders'); loadSpending();
     } catch (e) { Alert.alert('Order could not be placed', e instanceof Error ? e.message : 'Please try again.'); }
     finally { setBusy(false); }
   }
@@ -496,8 +527,18 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
       </>}
     </ScrollView>}
     {tab === 'orders' && <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: 20 + navHeight + 16 }]} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={pullRefresh} tintColor={mode === 'dark' ? colors.accent : colors.forest} colors={[colors.forest]} />}>
-      {!orders.length && <Text style={styles.sub}>Orders placed in this session will appear here.</Text>}
+      <View style={styles.total}>
+        <Text style={styles.sectionTitle}>Today</Text>
+        {ordersLoading && <ActivityIndicator size="small" color={mode === 'dark' ? colors.accent : colors.forest} />}
+      </View>
+      <Text style={styles.note}>
+        {shortDate(today)}
+        {orders.length > 0 ? ' · ' + orders.length + (orders.length === 1 ? ' order' : ' orders') + ' · ' + rupees(orders.reduce((n, o) => n + Number(o.total || 0), 0)) : ' · starts fresh each day'}
+      </Text>
+      {!!ordersError && <Text style={styles.error}>{ordersError}</Text>}
+      {!ordersLoading && !ordersError && !orders.length && <Text style={styles.sub}>No orders yet today. Add food from the menu to place one.</Text>}
       {orders.map(o => <View key={o.id} style={styles.orderCard}><View style={styles.total}><Text style={styles.sectionTitle}>#{o.number}</Text><Text style={styles.status}>{o.status}</Text></View>
+        {!!o.createdAt && <Text style={styles.note}>Ordered at {clockTime(o.createdAt)}</Text>}
         {o.items.map(i => <Text key={i.id} style={styles.sub}>{i.quantity} × {i.name}</Text>)}
         <Text style={styles.price}>{rupees(o.total)} · {o.payment}</Text>
         {!!readyEstimate(o) && <Text style={styles.sub}>Estimated ready: {readyEstimate(o)}</Text>}
