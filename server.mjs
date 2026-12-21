@@ -1,0 +1,239 @@
+import http from 'node:http';
+import { readFile, writeFile, mkdir, rename } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { toQR } from 'toqr';
+
+const root = path.dirname(fileURLToPath(import.meta.url));
+const testStudents = JSON.parse(await readFile(path.join(root, 'fixtures', 'students.json'), 'utf8'));
+const dataDir = process.env.CANTEEN_DATA_DIR || path.join(root, 'data');
+const dbFile = path.join(dataDir, 'canteen.json');
+const kitchens = [
+  { id: 1, name: 'South Indian', short: 'SI' },
+  { id: 2, name: 'Chinese', short: 'CH' },
+  { id: 3, name: 'Snacks', short: 'SN' },
+  { id: 4, name: 'Beverages', short: 'BV' }
+];
+const defaultSettings = { name: 'Campus Canteen', theme: 'forest', logo: '', mode: 'light', packs: [] };
+function settingsView() {
+  const s = db.settings || {};
+  const dashboardMode = s.dashboardMode || s.mode || 'light';
+  return { ...defaultSettings, ...s, mode: dashboardMode, dashboardMode };
+}
+const themes = ['forest', 'ocean', 'plum', 'terracotta', 'mono', 'spring', 'summer', 'autumn', 'winter'];
+function seed() {
+  const menu = [
+    ['Masala Dosa', 45, 45, 1, 'Breakfast'], ['Idli Plate', 30, 60, 1, 'Breakfast'],
+    ['Hakka Noodles', 65, 32, 2, 'Meals'], ['Fried Rice', 70, 28, 2, 'Meals'],
+    ['Veg Sandwich', 40, 35, 3, 'Snacks'], ['Samosa', 15, 80, 3, 'Snacks'],
+    ['Filter Coffee', 20, 70, 4, 'Drinks'], ['Masala Chai', 15, 90, 4, 'Drinks']
+  ].map(([name, price, stock, kitchenId, category], i) => ({ id: `item-${i + 1}`, name, price, stock, kitchenId, category }));
+  const now = Date.now();
+  const samples = [
+    [1048, 'STU1024', [[0, 2], [6, 1]], 'Paid', 'Preparing', 2],
+    [1047, 'STU1081', [[2, 1], [4, 1]], 'Paid', 'Ready', 7],
+    [1046, 'STU1036', [[1, 2]], 'Pending', 'Awaiting payment', 10],
+    [1045, 'STU1102', [[3, 1], [7, 2]], 'Paid', 'Preparing', 14],
+    [1044, 'STU1055', [[5, 3]], 'Paid', 'Collected', 20]
+  ];
+  const orders = samples.map(([number, studentId, lines, payment, status, minutes]) => {
+    const items = lines.map(([index, quantity]) => ({ ...menu[index], quantity }));
+    return { id: randomUUID(), number, studentId, items, total: items.reduce((a, i) => a + i.price * i.quantity, 0), payment, status, createdAt: new Date(now - minutes * 60000).toISOString(), tickets: payment === 'Paid' ? makeTickets(items, status) : [] };
+  });
+  return { menu, orders, nextNumber: 1049 };
+}
+function makeTickets(items, status = 'New') {
+  return [...new Set(items.map(i => i.kitchenId))].map(kitchenId => ({ id: randomUUID(), kitchenId, status: status === 'Ready' || status === 'Collected' ? 'Prepared' : status === 'Preparing' ? 'Preparing' : 'New', items: items.filter(i => i.kitchenId === kitchenId) }));
+}
+function estimateMinutes(items) {
+  const kitchenIds = [...new Set(items.map(i => i.kitchenId))];
+  return Math.max(5, ...kitchenIds.map(id => {
+    const queued = db.orders.flatMap(o => o.tickets || []).filter(t => t.kitchenId === id && t.status !== 'Prepared')
+      .reduce((sum, t) => sum + t.items.reduce((n, i) => n + i.quantity, 0), 0);
+    const quantity = items.filter(i => i.kitchenId === id).reduce((n, i) => n + i.quantity, 0);
+    return 5 + 2 * (queued + quantity);
+  }));
+}
+await mkdir(dataDir, { recursive: true });
+let db;
+try { db = JSON.parse(await readFile(dbFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; db = seed(); await writeFile(dbFile, JSON.stringify(db, null, 2)); }
+let saving = Promise.resolve();
+function save() {
+  const snapshot = JSON.stringify(db, null, 2);
+  saving = saving.then(async () => { await writeFile(dbFile + '.tmp', snapshot); await rename(dbFile + '.tmp', dbFile); });
+  return saving;
+}
+function fail(message, status = 400) { throw Object.assign(new Error(message), { status }); }
+function localDay(value) {
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '';
+  return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-');
+}
+async function body(req) {
+  let input = '';
+  for await (const chunk of req) { input += chunk; if (input.length > 700000) fail('Request too large', 413); }
+  try { return JSON.parse(input || '{}'); } catch { fail('Invalid request'); }
+}
+function menuFields(data) {
+  const name = String(data.name || '').trim();
+  const category = String(data.category || '').trim();
+  const price = Number(data.price), stock = Number(data.stock), kitchenId = Number(data.kitchenId);
+  if (!name || !category || !Number.isFinite(price) || price <= 0 || !/^(0|[1-9]\d*)$/.test(String(data.stock ?? '')) || !Number.isSafeInteger(stock) || stock < 0 || !kitchens.some(k => k.id === kitchenId)) fail('Enter a name, category, positive price, valid stock and kitchen.');
+  const image = String(data.image || '');
+  if (image && (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(image) || image.length > 650000)) fail('Choose a smaller JPG, PNG or WebP image.');
+  return { name: name.slice(0, 80), category: category.slice(0, 40), price: Math.round(price * 100) / 100, stock, kitchenId, image };
+}
+async function api(req, url) {
+  const parts = url.pathname.split('/').filter(Boolean);
+  if (parts[1] === 'settings' && req.method === 'GET') return settingsView();
+  if (parts[1] === 'settings' && req.method === 'PUT') {
+    const data = await body(req);
+    const name = String(data.name || '').trim();
+    const logo = String(data.logo || '');
+    const dashboardMode = data.dashboardMode || data.mode || 'light';
+    const packs = Array.isArray(data.packs) ? data.packs : [];
+    if (packs.length > 8 || packs.some(p => !p || typeof p.id !== 'string' || !/^pack-[a-z0-9-]+$/.test(p.id) || typeof p.name !== 'string' || !p.name.trim() || p.name.length > 40 || !/^#[0-9a-f]{6}$/i.test(p.primary) || !/^#[0-9a-f]{6}$/i.test(p.accent)) || new Set(packs.map(p => p.id)).size !== packs.length) fail('Check the seasonal theme packs.');
+    if (!name || name.length > 60 || !['light', 'dark'].includes(dashboardMode) || (!themes.includes(data.theme) && !packs.some(p => p.id === data.theme))) fail('Enter a name and choose valid display mode and theme.');
+    if (logo && (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(logo) || logo.length > 650000)) fail('Choose a smaller JPG, PNG or WebP logo.');
+    db.settings = { name, theme: data.theme, logo, mode: dashboardMode, dashboardMode, packs: packs.map(p => ({ id: p.id, name: p.name.trim(), primary: p.primary, accent: p.accent })) };
+    await save(); return db.settings;
+  }
+  if (req.method === 'POST' && parts[1] === 'demo-students' && parts[2] === 'lookup') {
+    const data = await body(req);
+    const student = testStudents.find(s => s.id === String(data.studentId || '').trim().toUpperCase());
+    if (!student) fail('Student ID was not found in the test directory.', 404);
+    return student;
+  }
+  if (parts[1] === 'students' && parts[2] && parts[3] === 'preferences') {
+    const studentId = String(parts[2]).trim().toUpperCase().slice(0, 40);
+    if (!studentId) fail('Student ID is required.');
+    const defaults = { mode: 'system', reduceMotion: false };
+    if (req.method === 'GET') {
+      const stored = db.studentPreferences?.[studentId] || {};
+      const mode = stored.mode === 'canteen' ? 'system' : (stored.mode || defaults.mode);
+      return { mode, reduceMotion: Boolean(stored.reduceMotion) };
+    }
+    if (req.method === 'PUT') {
+      const data = await body(req);
+      const rawMode = data.mode ?? 'system';
+      const mode = rawMode === 'canteen' ? 'system' : rawMode;
+      const reduceMotion = Boolean(data.reduceMotion);
+      if (!['system', 'light', 'dark'].includes(mode)) fail('Choose a valid display mode.');
+      if (!db.studentPreferences) db.studentPreferences = {};
+      db.studentPreferences[studentId] = { mode, reduceMotion };
+      await save();
+      return db.studentPreferences[studentId];
+    }
+  }
+  if (req.method === 'GET' && parts[1] === 'students' && parts[2] && parts[3] === 'orders') {
+    const studentId = String(parts[2]).trim().toUpperCase().slice(0, 40);
+    if (!studentId) fail('Student ID is required.');
+    const from = (url.searchParams.get('from') || '').trim();
+    const to = (url.searchParams.get('to') || '').trim();
+    const isDay = v => /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v + 'T00:00:00'));
+    if (from && !isDay(from)) fail('Enter a valid start date (YYYY-MM-DD).');
+    if (to && !isDay(to)) fail('Enter a valid end date (YYYY-MM-DD).');
+    if (from && to && from > to) fail('The start date must be on or before the end date.');
+    const orders = db.orders
+      .filter(o => String(o.studentId || '').trim().toUpperCase() === studentId)
+      .filter(o => {
+        const day = localDay(o.paidAt || o.createdAt);
+        if (!day) return false;
+        if (from && day < from) return false;
+        if (to && day > to) return false;
+        return true;
+      })
+      .sort((a, b) => new Date(b.paidAt || b.createdAt).getTime() - new Date(a.paidAt || a.createdAt).getTime());
+    const paid = orders.filter(o => o.payment === 'Paid');
+    const pending = orders.filter(o => o.payment !== 'Paid');
+    const round2 = n => Math.round(n * 100) / 100;
+    return {
+      studentId,
+      from: from || null,
+      to: to || null,
+      orders,
+      summary: {
+        totalSpent: round2(paid.reduce((sum, o) => sum + Number(o.total || 0), 0)),
+        pendingTotal: round2(pending.reduce((sum, o) => sum + Number(o.total || 0), 0)),
+        paidCount: paid.length,
+        pendingCount: pending.length,
+        itemCount: paid.reduce((sum, o) => sum + (o.items || []).reduce((n, i) => n + Number(i.quantity || 0), 0), 0)
+      }
+    };
+  }
+  if (req.method === 'GET' && parts[1] === 'menu' && !parts[2]) return { menu: db.menu.filter(i => !i.archived) };
+  if (req.method === 'GET' && parts[1] === 'orders' && parts[2] && !parts[3]) {
+    const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
+    return order;
+  }
+  if (req.method === 'GET' && parts[1] === 'state') return { ...db, settings: settingsView(), menu: db.menu.filter(i => !i.archived), kitchens };
+  if (parts[1] === 'menu' && req.method === 'POST' && !parts[2]) {
+    const item = { id: randomUUID(), ...menuFields(await body(req)) }; db.menu.push(item); await save(); return item;
+  }
+  if (parts[1] === 'menu' && req.method === 'PUT' && parts[2]) {
+    const item = db.menu.find(i => i.id === parts[2] && !i.archived); if (!item) fail('Item not found', 404);
+    Object.assign(item, menuFields(await body(req))); await save(); return item;
+  }
+  if (parts[1] === 'menu' && req.method === 'DELETE' && parts[2]) {
+    const item = db.menu.find(i => i.id === parts[2] && !i.archived); if (!item) fail('Item not found', 404);
+    item.archived = true; await save(); return { removed: true };
+  }
+  if (parts[1] === 'orders' && req.method === 'POST' && !parts[2]) {
+    const data = await body(req), studentId = String(data.studentId || '').trim();
+    if (!studentId || !Array.isArray(data.items) || !data.items.length) fail('Student ID and items are required.');
+    const quantities = new Map();
+    for (const line of data.items) { const q = Number(line.quantity); if (!Number.isInteger(q) || q < 1) fail('Invalid quantity'); quantities.set(line.id, (quantities.get(line.id) || 0) + q); }
+    const items = [...quantities].map(([id, quantity]) => { const item = db.menu.find(i => i.id === id && !i.archived); if (!item || item.stock < quantity) fail('An item is unavailable or has insufficient stock.'); return { ...item, quantity }; });
+    const order = { id: randomUUID(), number: db.nextNumber++, studentId: studentId.slice(0, 40), items, total: items.reduce((a, i) => a + i.price * i.quantity, 0), payment: 'Pending', status: 'Awaiting payment', createdAt: new Date().toISOString(), estimatedMinutes: estimateMinutes(items), tickets: [] };
+    db.orders.unshift(order); await save(); return order;
+  }
+  if (parts[1] === 'orders' && parts[3] === 'pay' && req.method === 'POST') {
+    const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
+    if (order.payment === 'Paid') return order;
+    for (const line of order.items) { const item = db.menu.find(i => i.id === line.id && !i.archived); if (!item || item.stock < line.quantity) fail(`${line.name} is no longer available in the requested quantity.`); }
+    for (const line of order.items) db.menu.find(i => i.id === line.id).stock -= line.quantity;
+    order.estimatedMinutes = estimateMinutes(order.items);
+    order.payment = 'Paid'; order.status = 'Preparing'; order.paidAt = new Date().toISOString(); order.estimatedReadyAt = new Date(Date.now() + order.estimatedMinutes * 60000).toISOString(); order.transactionId = 'TXN-' + randomUUID(); order.paymentMethod = 'Cash'; order.tickets = makeTickets(order.items);
+    await save(); return order;
+  }
+  if (parts[1] === 'tickets' && parts[3] === 'prepare' && req.method === 'POST') {
+    const order = db.orders.find(o => o.tickets.some(t => t.id === parts[2])); if (!order) fail('Ticket not found', 404);
+    const ticket = order.tickets.find(t => t.id === parts[2]); ticket.status = 'Prepared';
+    if (order.tickets.every(t => t.status === 'Prepared') && order.status !== 'Collected') order.status = 'Ready';
+    await save(); return order;
+  }
+  if (parts[1] === 'orders' && parts[3] === 'collect' && req.method === 'POST') {
+    const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
+    if (order.status !== 'Ready' && order.status !== 'Collected') fail('All kitchen tickets must be prepared first.');
+    order.status = 'Collected'; order.collectedAt = new Date().toISOString(); await save(); return order;
+  }
+  fail('Not found', 404);
+}
+const files = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/styles.css': ['styles.css', 'text/css'] };
+function receiptQr(order) {
+  const cells = toQR('canteen-pickup:' + order.id);
+  const size = Math.sqrt(cells.length);
+  let shape = '';
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    if (cells[y * size + x]) shape += `M${x + 4} ${y + 4}h1v1h-1z`;
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size + 8} ${size + 8}" shape-rendering="crispEdges"><path fill="white" d="M0 0h${size + 8}v${size + 8}H0z"/><path fill="black" d="${shape}"/></svg>`;
+}
+http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname.startsWith('/api/receipt-qr/') && req.method === 'GET') {
+      const order = db.orders.find(o => o.id === url.pathname.split('/').at(-1) && o.payment === 'Paid');
+      if (!order) fail('Paid receipt not found', 404);
+      res.writeHead(200, { 'Content-Type': 'image/svg+xml' }); res.end(receiptQr(order)); return;
+    }
+    if (url.pathname.startsWith('/api/')) {
+      const result = await api(req, url); res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+    }
+    const file = files[url.pathname]; if (!file) fail('Not found', 404);
+    const content = await readFile(path.join(root, 'public', file[0])); res.writeHead(200, { 'Content-Type': file[1] }); res.end(content);
+  } catch (e) { res.writeHead(e.status || 500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: e.message })); }
+}).listen(Number(process.env.PORT ?? 3000), process.env.HOST || '127.0.0.1', function () {
+  console.log(`Canteen Operations running at http://localhost:${this.address().port}`);
+});

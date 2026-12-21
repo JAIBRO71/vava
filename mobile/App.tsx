@@ -1,0 +1,775 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AccessibilityInfo, ActivityIndicator, Alert, Animated, BackHandler, Easing, Image, KeyboardAvoidingView, Platform, Pressable, RefreshControl, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View, useColorScheme } from 'react-native';
+import { StatusBar } from 'expo-status-bar';
+import { GlassView, isGlassEffectAPIAvailable, isLiquidGlassAvailable } from 'expo-glass-effect';
+import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
+
+type MenuItem = { id: string; name: string; price: number; stock: number; category: string; kitchenId: number; image?: string };
+type Order = { id: string; number: number; studentId: string; total: number; payment: string; transactionId?: string; status: string; createdAt?: string; paidAt?: string; estimatedMinutes?: number; estimatedReadyAt?: string; items: (MenuItem & { quantity: number })[] };
+type SpendingRange = 'today' | '7d' | '30d' | 'all' | 'custom';
+type SpendingData = { studentId: string; from: string | null; to: string | null; orders: Order[]; summary: { totalSpent: number; pendingTotal: number; paidCount: number; pendingCount: number; itemCount: number } };
+type DemoStudent = { id: string; name: string; department: string; year: number };
+function localDay(date: Date) {
+  return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
+}
+function shiftDays(days: number) {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  return localDay(d);
+}
+function shortDate(value?: string) {
+  if (!value) return '';
+  const d = new Date(value.length === 10 ? value + 'T00:00:00' : value);
+  if (Number.isNaN(d.getTime())) return value;
+  return d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+}
+type Tab = 'menu' | 'cart' | 'orders' | 'settings';
+type StudentPrefs = { mode: 'system' | 'light' | 'dark'; reduceMotion: boolean };
+const defaultStudentPrefs: StudentPrefs = { mode: 'system', reduceMotion: false };
+const API = process.env.EXPO_PUBLIC_API_URL || (Platform.OS === 'android' ? 'http://10.0.2.2:3000' : 'http://localhost:3000');
+const categories = ['All', 'Breakfast', 'Meals', 'Snacks', 'Drinks'];
+const emoji: Record<string, string> = { Breakfast: '🥘', Meals: '🍜', Snacks: '🥪', Drinks: '☕' };
+const rupees = (n: number) => '₹' + n.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+function readyEstimate(order: Order) {
+  if (order.status === 'Ready' || order.status === 'Collected') return 'Ready';
+  if (order.estimatedReadyAt) {
+    const date = new Date(order.estimatedReadyAt);
+    return date.getTime() <= Date.now() ? 'Due soon' : 'Around ' + date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  return order.estimatedMinutes ? '~' + order.estimatedMinutes + ' min after payment' : '';
+}
+type ThemePack = { id: string; name: string; primary: string; accent: string };
+type BrandSettings = { name: string; theme: string; logo: string; mode?: 'light' | 'dark'; studentMode?: 'light' | 'dark'; packs?: ThemePack[] };
+const brandColors: Record<string, { forest: string; accent: string; bg: string }> = {
+  forest: { forest: '#183c32', accent: '#d9f28a', bg: '#f5f6f1' },
+  ocean: { forest: '#16466a', accent: '#a6e7f5', bg: '#f1f6fa' },
+  plum: { forest: '#57345e', accent: '#efd1f7', bg: '#f7f2f8' },
+  terracotta: { forest: '#743d2c', accent: '#ffd3a6', bg: '#faf4ef' },
+  mono: { forest: '#242424', accent: '#e5e5e5', bg: '#f5f5f5' },
+  spring: { forest: '#41633c', accent: '#f6c5db', bg: '#f4f8ef' },
+  summer: { forest: '#146477', accent: '#ffe18a', bg: '#eff9fa' },
+  autumn: { forest: '#804323', accent: '#f8bc70', bg: '#fbf4eb' },
+  winter: { forest: '#344b75', accent: '#c9e7ff', bg: '#f1f5fb' },
+};
+const defaultBrand: BrandSettings = { name: 'Campus Canteen', theme: 'forest', logo: '' };
+const BrandContext = React.createContext<{ brand: BrandSettings; prefs: StudentPrefs }>({ brand: defaultBrand, prefs: defaultStudentPrefs });
+function useBrand() {
+  const { brand, prefs } = React.useContext(BrandContext);
+  const systemScheme: 'light' | 'dark' = useColorScheme() === 'dark' ? 'dark' : 'light';
+  const mode = prefs.mode === 'system' ? systemScheme : prefs.mode;
+  const pack = brand.packs?.find(p => p.id === brand.theme);
+  const palette = pack ? { forest: pack.primary, accent: pack.accent, bg: '#f5f6f1' } : brandColors[brand.theme] || brandColors.forest;
+  const colors = { ...palette, bg: mode === 'dark' ? '#16181c' : palette.bg };
+  const styles = React.useMemo(() => makeBrandStyles(colors, mode === 'dark'), [colors.forest, colors.accent, colors.bg, mode]);
+  return { ...brand, systemScheme, mode, prefs, colors, styles };
+}
+async function api<T>(route: string, method = 'GET', data?: unknown): Promise<T> {
+  const response = await fetch(API + '/api/' + route, {
+    method, headers: { 'Content-Type': 'application/json' }, ...(data ? { body: JSON.stringify(data) } : {})
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'Unable to complete request');
+  return result as T;
+}
+function FoodPhoto({ item }: { item: MenuItem }) {
+  const { styles } = useBrand();
+  return item.image ? <Image source={{ uri: item.image }} style={styles.photo} resizeMode="cover" /> :
+    <View style={[styles.photo, styles.photoFallback]}><Text style={styles.foodEmoji}>{emoji[item.category] || '🍽️'}</Text></View>;
+}
+function Action({ title, onPress, disabled = false }: { title: string; onPress: () => void; disabled?: boolean }) {
+  const { colors, styles } = useBrand();
+  return <Pressable accessibilityRole="button" disabled={disabled} onPress={onPress} style={[styles.action, { backgroundColor: colors.forest }, disabled && styles.disabled]}><Text style={styles.actionText}>{title}</Text></Pressable>;
+}
+function CartIcon({ active }: { active: boolean }) {
+  const { colors, styles, mode } = useBrand();
+  const color = active ? (mode === 'dark' ? colors.accent : colors.forest) : '#89988e';
+  return <View style={styles.cartIcon} accessibilityElementsHidden importantForAccessibility="no">
+    <View style={[styles.cartHandle, { backgroundColor: color }]} />
+    <View style={[styles.cartBasket, { borderColor: color }]} />
+    <View style={[styles.cartRail, { backgroundColor: color }]} />
+    <View style={[styles.cartWheel, { left: 10, backgroundColor: color }]} />
+    <View style={[styles.cartWheel, { left: 21, backgroundColor: color }]} />
+  </View>;
+}
+function ScanIcon() {
+  const { styles } = useBrand();
+  return <View style={styles.scanIcon} accessibilityElementsHidden importantForAccessibility="no">
+    <View style={[styles.scanCorner, styles.scanTL]} /><View style={[styles.scanCorner, styles.scanTR]} />
+    <View style={[styles.scanCorner, styles.scanBL]} /><View style={[styles.scanCorner, styles.scanBR]} />
+    <View style={styles.scanLine} />
+  </View>;
+}
+function SettingsIcon({ active }: { active: boolean }) {
+  const { colors, mode } = useBrand();
+  const color = active ? (mode === 'dark' ? colors.accent : colors.forest) : '#89988e';
+  const knobBg = mode === 'dark' ? '#25282e' : '#ffffff';
+  return <View style={baseStyles.settingsIcon} accessibilityElementsHidden importantForAccessibility="no">
+    <View style={[baseStyles.sliderTrack, { top: 6, backgroundColor: color }]} />
+    <View style={[baseStyles.sliderKnob, { top: 3, right: 3, borderColor: color, backgroundColor: knobBg }]} />
+    <View style={[baseStyles.sliderTrack, { top: 13, backgroundColor: color }]} />
+    <View style={[baseStyles.sliderKnob, { top: 10, left: 3, borderColor: color, backgroundColor: knobBg }]} />
+    <View style={[baseStyles.sliderTrack, { top: 20, backgroundColor: color }]} />
+    <View style={[baseStyles.sliderKnob, { top: 17, right: 6, borderColor: color, backgroundColor: knobBg }]} />
+  </View>;
+}
+function ScanGuides({ reduced }: { reduced: boolean }) {
+  const { styles } = useBrand();
+  const sweep = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (reduced) { sweep.setValue(0.5); return; }
+    sweep.setValue(0);
+    const animation = Animated.loop(Animated.sequence([
+      Animated.timing(sweep, { toValue: 1, duration: 1800, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+      Animated.timing(sweep, { toValue: 0, duration: 1800, easing: Easing.inOut(Easing.sin), useNativeDriver: true })
+    ]));
+    animation.start();
+    return () => animation.stop();
+  }, [reduced, sweep]);
+  return <View pointerEvents="none" style={styles.scanOverlay}><View style={styles.scanTarget}>
+    <View style={[styles.targetCorner, styles.targetTL]} /><View style={[styles.targetCorner, styles.targetTR]} />
+    <View style={[styles.targetCorner, styles.targetBL]} /><View style={[styles.targetCorner, styles.targetBR]} />
+    <Animated.View style={[styles.targetGlow, { transform: [{ translateY: sweep.interpolate({ inputRange: [0, 1], outputRange: [0, 194] }) }] }]}>
+      <View style={styles.targetLine} />
+    </Animated.View>
+  </View></View>;
+}
+function PickupScanner({ studentId, onClose, onCollected, reducedMotion }: { studentId: string; onClose: () => void; onCollected: (order: Order) => void; reducedMotion: boolean }) {
+  const { styles, mode } = useBrand();
+  const transition = useRef(new Animated.Value(reducedMotion ? 1 : 0)).current;
+  const cameraCurtain = useRef(new Animated.Value(1)).current;
+  const closing = useRef(false);
+  useEffect(() => {
+    if (reducedMotion) { transition.setValue(1); return; }
+    const animation = Animated.timing(transition, { toValue: 1, duration: 360, easing: Easing.out(Easing.cubic), useNativeDriver: true });
+    animation.start();
+    return () => animation.stop();
+  }, [reducedMotion, transition]);
+  const closeScanner = useCallback(() => {
+    if (closing.current) return;
+    closing.current = true;
+    if (reducedMotion) { onClose(); return; }
+    Animated.timing(transition, { toValue: 0, duration: 220, easing: Easing.in(Easing.cubic), useNativeDriver: true })
+      .start(({ finished }) => { if (finished) onClose(); });
+  }, [onClose, reducedMotion, transition]);
+  function revealCamera() {
+    if (reducedMotion) { cameraCurtain.setValue(0); return; }
+    Animated.timing(cameraCurtain, { toValue: 0, duration: 350, easing: Easing.out(Easing.quad), useNativeDriver: true }).start();
+  }
+  const [permission, requestPermission] = useCameraPermissions();
+  const [found, setFound] = useState<Order | null>(null);
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const locked = useRef(false);
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => { closeScanner(); return true; });
+    return () => subscription.remove();
+  }, [closeScanner]);
+  async function scan(result: BarcodeScanningResult) {
+    if (locked.current) return;
+    locked.current = true; setBusy(true);
+    try {
+      const match = /^canteen-pickup:([0-9a-f-]{36})$/i.exec(result.data.trim());
+      if (!match) throw new Error('This is not a canteen pickup QR.');
+      const order = await api<Order>('orders/' + match[1]);
+      if (order.studentId !== studentId) throw new Error('This receipt belongs to another student.');
+      setFound(order); setMessage('');
+    } catch (e) { setMessage(e instanceof Error ? e.message : 'Could not read the order.'); }
+    finally { setBusy(false); }
+  }
+  function scanAgain() { locked.current = false; setFound(null); setMessage(''); }
+  async function collect() {
+    if (!found || busy) return;
+    setBusy(true);
+    try { const order = await api<Order>('orders/' + found.id + '/collect', 'POST'); onCollected(order); }
+    catch (e) { setMessage(e instanceof Error ? e.message : 'Could not update the order.'); }
+    finally { setBusy(false); }
+  }
+  return <Animated.View accessibilityViewIsModal style={[styles.scannerLayer, { opacity: transition, transform: [
+    { translateY: transition.interpolate({ inputRange: [0, 1], outputRange: [48, 0] }) },
+    { scale: transition.interpolate({ inputRange: [0, 1], outputRange: [0.98, 1] }) }
+  ] }]}><View style={styles.safe}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
+    <View style={[styles.header, styles.scanHeader]}><Pressable accessibilityRole="button" accessibilityLabel="Back to app" onPress={closeScanner} style={styles.backButton}><Text style={styles.backText}>‹ Back</Text></Pressable>
+      <Text style={styles.scanTitle}>Pickup scan</Text></View>
+    <View style={styles.scanScreen}>
+      {found ? <View style={styles.orderCard}><Text style={styles.sectionTitle}>Order #{found.number}</Text><Text style={styles.sub}>{found.status}</Text>
+        {found.status === 'Ready' && <Action title={busy ? 'Updating…' : 'Mark picked up'} disabled={busy} onPress={collect} />}
+        <Action title="Scan again" onPress={scanAgain} /></View> :
+        message ? <View style={styles.orderCard}><Text style={styles.error}>{message}</Text><Action title="Scan again" onPress={scanAgain} /></View> :
+        !permission?.granted ? <View style={styles.orderCard}><Text style={styles.sub}>Camera access is needed to scan your receipt.</Text>
+          <Action title="Allow camera" onPress={() => { requestPermission().catch(() => setMessage('Camera permission is unavailable.')); }} /></View> :
+        <><View style={styles.cameraFrame}><CameraView style={styles.camera} facing="back" zoom={0} ratio="4:3" onCameraReady={revealCamera} barcodeScannerSettings={{ barcodeTypes: ['qr'] }} onBarcodeScanned={busy ? undefined : scan} />
+          <Animated.View pointerEvents="none" style={[styles.cameraCurtain, { opacity: cameraCurtain }]} />
+          <ScanGuides reduced={reducedMotion} />
+        </View>
+          <Text style={styles.sub}>Point the camera at the QR on your paid receipt.</Text></>}
+      {found && !!message && <Text style={styles.error}>{message}</Text>}
+    </View>
+  </View></Animated.View>;
+}
+function useReducedMotion() {
+  const [reduced, setReduced] = useState(true);
+  useEffect(() => {
+    AccessibilityInfo.isReduceMotionEnabled().then(setReduced).catch(() => {});
+    const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduced);
+    return () => sub.remove();
+  }, []);
+  return reduced;
+}
+function EnterAnimation({ children, reduced, delay = 0, distance = 14 }: { children: React.ReactNode; reduced: boolean; delay?: number; distance?: number }) {
+  const progress = useRef(new Animated.Value(reduced ? 1 : 0)).current;
+  useEffect(() => {
+    if (reduced) { progress.setValue(1); return; }
+    const animation = Animated.timing(progress, { toValue: 1, duration: 280, delay, useNativeDriver: true });
+    animation.start();
+    return () => animation.stop();
+  }, [progress, reduced, delay]);
+  return <Animated.View style={{ opacity: progress, transform: [{ translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [distance, 0] }) }] }}>{children}</Animated.View>;
+}
+function CartMotionBar({ count, total, reduced, glass, onPress }: { count: number; total: number; reduced: boolean; glass: boolean; onPress: () => void }) {
+  const { colors, styles } = useBrand();
+  const pulse = useRef(new Animated.Value(1)).current;
+  const previous = useRef(count);
+  useEffect(() => {
+    if (reduced || previous.current === count) { previous.current = count; return; }
+    previous.current = count;
+    const animation = Animated.sequence([
+      Animated.timing(pulse, { toValue: 1.06, duration: 110, useNativeDriver: true }),
+      Animated.spring(pulse, { toValue: 1, friction: 5, useNativeDriver: true })
+    ]);
+    animation.start();
+    return () => animation.stop();
+  }, [count, pulse, reduced]);
+  return <EnterAnimation reduced={reduced} distance={24}><View style={[styles.cartBar, { backgroundColor: colors.forest }, glass && styles.cartBarGlass]}>
+    {glass && <GlassView pointerEvents="none" glassEffectStyle="regular" colorScheme="dark" tintColor={colors.forest} style={StyleSheet.absoluteFill} />}
+    <View style={styles.flex}><Animated.View style={{ transform: [{ scale: pulse }], alignSelf: 'flex-start' }}>
+      <Text style={styles.cartBarCount}>{count} {count === 1 ? 'item' : 'items'}</Text><Text style={styles.cartBarTotal}>{rupees(total)}</Text>
+    </Animated.View></View>
+    <Pressable accessibilityRole="button" onPress={onPress} style={({ pressed }) => [styles.cartBarButton, { backgroundColor: colors.accent }, pressed && styles.pressed]}><Text style={[styles.cartBarButtonText, { color: readableOn(colors.accent) }]}>Continue to payment →</Text></Pressable>
+  </View></EnterAnimation>;
+}
+export default function App() {
+  const [brand, setBrand] = useState<BrandSettings>(defaultBrand);
+  const [prefs, setPrefs] = useState<StudentPrefs>(defaultStudentPrefs);
+  const refreshBrand = useCallback(async () => {
+    const value = await api<BrandSettings>('settings');
+    setBrand(value);
+  }, []);
+  useEffect(() => {
+    let active = true;
+    const update = () => api<BrandSettings>('settings').then(value => { if (active) setBrand(value); }).catch(() => {});
+    update();
+    const timer = setInterval(update, 15000);
+    return () => { active = false; clearInterval(timer); };
+  }, []);
+  const contextValue = useMemo(() => ({ brand, prefs }), [brand, prefs]);
+  return <BrandContext.Provider value={contextValue}><CampusApp prefs={prefs} setPrefs={setPrefs} refreshBrand={refreshBrand} /></BrandContext.Provider>;
+}
+function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; setPrefs: React.Dispatch<React.SetStateAction<StudentPrefs>>; refreshBrand: () => Promise<void> }) {
+  const { name, logo, systemScheme, colors, styles, mode } = useBrand();
+  const [cartBarHeight, setCartBarHeight] = useState(80);
+  const [navHeight, setNavHeight] = useState(72);
+  const deviceReducedMotion = useReducedMotion();
+  const reducedMotion = deviceReducedMotion || prefs.reduceMotion;
+  const [prefsStatus, setPrefsStatus] = useState('');
+  const [spendingRange, setSpendingRange] = useState<SpendingRange>('today');
+  const [customFrom, setCustomFrom] = useState(() => shiftDays(-6));
+  const [customTo, setCustomTo] = useState(() => shiftDays(0));
+  const [spending, setSpending] = useState<SpendingData | null>(null);
+  const [spendingLoading, setSpendingLoading] = useState(false);
+  const [spendingError, setSpendingError] = useState('');
+  const [showAllSpending, setShowAllSpending] = useState(false);
+  const glassNavigation = Platform.OS === 'ios' && isGlassEffectAPIAvailable() && isLiquidGlassAvailable();
+  const [student, setStudent] = useState<DemoStudent | null>(null);
+  const studentId = student?.id || '';
+  const [entry, setEntry] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState('');
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [tab, setTab] = useState<Tab>('menu');
+  const [menu, setMenu] = useState<MenuItem[]>([]);
+  const [category, setCategory] = useState('All');
+  const [search, setSearch] = useState('');
+  const menuScroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const lastMenuTap = useRef(0);
+  const [cart, setCart] = useState<Record<string, number>>({});
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const loadMenu = useCallback(async () => {
+    try { const data = await api<{ menu: MenuItem[] }>('menu'); setMenu(data.menu); setError(''); }
+    catch { setError('Cannot reach the canteen. Check the connection and try again.'); }
+    finally { setLoading(false); }
+  }, []);
+  async function enterDemo() {
+    if (!entry.trim() || loginBusy) return;
+    setLoginBusy(true); setLoginError('');
+    try { setStudent(await api<DemoStudent>('demo-students/lookup', 'POST', { studentId: entry.trim() })); }
+    catch (e) { setLoginError(e instanceof Error ? e.message : 'Could not reach the test directory.'); }
+    finally { setLoginBusy(false); }
+  }
+  useEffect(() => { loadMenu(); }, [loadMenu]);
+  useEffect(() => {
+    if (!studentId) { setPrefs(defaultStudentPrefs); setPrefsStatus(''); return; }
+    let active = true;
+    api<StudentPrefs>('students/' + encodeURIComponent(studentId) + '/preferences')
+      .then(value => {
+        if (!active) return;
+        const normalizedMode = (value.mode as string) === 'canteen' ? 'system' : value.mode;
+        setPrefs({ mode: normalizedMode, reduceMotion: Boolean(value.reduceMotion) });
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [studentId, setPrefs]);
+  const loadSpending = useCallback(async (range: SpendingRange = spendingRange, fromInput = customFrom, toInput = customTo) => {
+    if (!studentId) { setSpending(null); setSpendingError(''); return; }
+    let query = '';
+    const todayStr = shiftDays(0);
+    if (range === 'today') query = '?from=' + todayStr + '&to=' + todayStr;
+    else if (range === '7d') query = '?from=' + shiftDays(-6) + '&to=' + todayStr;
+    else if (range === '30d') query = '?from=' + shiftDays(-29) + '&to=' + todayStr;
+    else if (range === 'custom') {
+      const f = fromInput.trim();
+      const t = toInput.trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(f) || !/^\d{4}-\d{2}-\d{2}$/.test(t)) {
+        setSpendingError('Enter dates as YYYY-MM-DD.');
+        return;
+      }
+      if (f > t) {
+        setSpendingError('Start date must be on or before end date.');
+        return;
+      }
+      query = '?from=' + encodeURIComponent(f) + '&to=' + encodeURIComponent(t);
+    }
+    setSpendingLoading(true);
+    setSpendingError('');
+    try {
+      const data = await api<SpendingData>('students/' + encodeURIComponent(studentId) + '/orders' + query);
+      setSpending(data);
+    } catch (e) {
+      setSpendingError(e instanceof Error ? e.message : 'Could not load spending history.');
+    } finally {
+      setSpendingLoading(false);
+    }
+  }, [studentId, spendingRange, customFrom, customTo]);
+  useEffect(() => {
+    if (!studentId) { setSpending(null); setSpendingError(''); setShowAllSpending(false); return; }
+    if (spendingRange !== 'custom') loadSpending(spendingRange);
+  }, [studentId, spendingRange, tab, loadSpending]);
+  async function updatePrefs(patch: Partial<StudentPrefs>) {
+    const merged: StudentPrefs = { ...prefs, ...patch };
+    setPrefs(merged);
+    if (!studentId) return;
+    setPrefsStatus('Saving…');
+    try {
+      const saved = await api<StudentPrefs>('students/' + encodeURIComponent(studentId) + '/preferences', 'PUT', merged);
+      setPrefs({ ...defaultStudentPrefs, mode: saved.mode, reduceMotion: Boolean(saved.reduceMotion) });
+      setPrefsStatus('Saved for ' + studentId);
+    } catch (e) {
+      setPrefsStatus(e instanceof Error ? e.message : 'Could not save settings.');
+    }
+  }
+  function switchStudent() {
+    setStudent(null); setEntry(''); setLoginError(''); setCart({}); setOrders([]);
+    setPrefs(defaultStudentPrefs); setPrefsStatus(''); setSpending(null); setSpendingError(''); setSpendingRange('today'); setShowAllSpending(false); setTab('menu');
+  }
+  async function pullRefresh() {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      if (tab === 'orders') {
+        const updated = await Promise.all(orders.map(o => api<Order>('orders/' + o.id).catch(() => o)));
+        setOrders(updated);
+      } else await loadMenu();
+    } finally { setRefreshing(false); }
+  }
+  useEffect(() => {
+    if (!studentId) return;
+    const timer = setInterval(loadMenu, 15000);
+    return () => clearInterval(timer);
+  }, [studentId, loadMenu]);
+  useEffect(() => {
+    if (!orders.length) return;
+    const timer = setInterval(async () => {
+      const updated = await Promise.all(orders.map(o => api<Order>('orders/' + o.id).catch(() => o)));
+      setOrders(updated);
+    }, 6000);
+    return () => clearInterval(timer);
+  }, [orders.length]);
+  const shown = useMemo(() => menu.filter(i => (category === 'All' || i.category === category) && i.name.toLowerCase().includes(search.toLowerCase())), [menu, category, search]);
+  const lines = menu.filter(i => (cart[i.id] || 0) > 0);
+  const count = lines.reduce((n, i) => n + cart[i.id], 0);
+  const total = lines.reduce((n, i) => n + i.price * cart[i.id], 0);
+  function selectTab(next: Tab) {
+    if (next === 'menu') {
+      const now = Date.now();
+      if (now - lastMenuTap.current < 350) {
+        setCategory('All'); setSearch('');
+        menuScroll.current?.scrollTo({ y: 0, animated: !reducedMotion });
+        lastMenuTap.current = 0;
+      } else lastMenuTap.current = now;
+    } else lastMenuTap.current = 0;
+    setTab(next);
+  }
+  function quantity(item: MenuItem, delta: number) {
+    setCart(c => ({ ...c, [item.id]: Math.max(0, Math.min(item.stock, (c[item.id] || 0) + delta)) }));
+  }
+  async function placeOrder() {
+    if (busy || !count) return;
+    setBusy(true);
+    try {
+      const order = await api<Order>('orders', 'POST', { studentId, items: lines.map(i => ({ id: i.id, quantity: cart[i.id] })) });
+      setOrders(o => [order, ...o]); setCart({}); setTab('orders'); loadSpending();
+    } catch (e) { Alert.alert('Order could not be placed', e instanceof Error ? e.message : 'Please try again.'); }
+    finally { setBusy(false); }
+  }
+  function Stepper({ item }: { item: MenuItem }) {
+    const q = cart[item.id] || 0;
+    return q ? <View style={styles.stepper}><Pressable onPress={() => quantity(item, -1)}><Text style={styles.stepText}>−</Text></Pressable><Text style={styles.stepText}>{q}</Text><Pressable onPress={() => quantity(item, 1)}><Text style={styles.stepText}>+</Text></Pressable></View> :
+      <Pressable disabled={!item.stock} onPress={() => quantity(item, 1)} style={[styles.add, !item.stock && styles.disabled]}><Text style={styles.addText}>{item.stock ? '+ Add' : 'Sold out'}</Text></Pressable>;
+  }
+  if (!studentId) return <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} /><KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.login}>
+    <View style={[styles.brandMark, { backgroundColor: colors.accent }]}>{logo ? <Image source={{ uri: logo }} style={styles.brandLogo} resizeMode="contain" /> : <Text style={styles.brandEmoji}>🍽️</Text>}</View>
+    <Text style={styles.eyebrow}>{name.toUpperCase()}</Text><Text style={styles.loginTitle}>Your next meal, ready ahead.</Text>
+    <Text style={styles.sub}>Browse the canteen menu and place a pickup order.</Text>
+    <Text style={styles.label}>Student ID</Text><TextInput value={entry} onChangeText={setEntry} autoCapitalize="characters" placeholder="e.g. STU1024" style={styles.input} maxLength={40} onSubmitEditing={enterDemo} />
+    {loginError ? <Text style={styles.error}>{loginError}</Text> : null}
+    <Action title={loginBusy ? 'Loading…' : 'Continue'} disabled={!entry.trim() || loginBusy} onPress={enterDemo} />
+    <Text style={styles.note}>Test directory · Try STU1024, STU1081, STU1036 or STU1102. Demo entry only.</Text>
+  </KeyboardAvoidingView></SafeAreaView>;
+  return <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
+    <View style={styles.header}><View style={styles.brandHeader}>{logo ? <Image source={{ uri: logo }} style={styles.headerLogo} resizeMode="contain" /> : null}<View style={styles.flex}><Text style={styles.eyebrow}>{name.toUpperCase()}</Text><Text style={styles.title}>{tab === 'menu' ? 'Food menu' : tab === 'cart' ? 'Your cart' : tab === 'orders' ? 'Your orders' : 'Settings'}</Text></View></View>
+      <View style={styles.headerActions}>
+      <Pressable accessibilityRole="button" accessibilityLabel="Scan pickup receipt" onPress={() => setScannerOpen(true)} style={styles.avatar}><ScanIcon /></Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel="Open settings" onPress={() => setTab('settings')} style={styles.avatar}><Text style={styles.avatarText}>{student?.name.split(' ').map(n => n[0]).join('').slice(0, 2)}</Text></Pressable>
+      </View>
+    </View>
+    {tab === 'menu' && <ScrollView ref={menuScroll} contentContainerStyle={[styles.scroll, { paddingBottom: count > 0 ? 92 + cartBarHeight + 16 : 20 + navHeight + 16 }]} keyboardShouldPersistTaps="handled" refreshControl={<RefreshControl refreshing={refreshing} onRefresh={pullRefresh} tintColor={mode === 'dark' ? colors.accent : colors.forest} colors={[colors.forest]} />}>
+      <View style={[styles.hero, { backgroundColor: colors.forest }]}><Text style={[styles.heroKicker, { color: colors.accent }]}>ORDER AHEAD</Text><Text style={styles.heroTitle}>Skip the lunch queue.</Text><Text style={styles.heroSub}>Choose your meal and collect at the canteen.</Text></View>
+      <TextInput style={styles.input} placeholder="Search food" value={search} onChangeText={setSearch} />
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>{[...new Set([...categories, ...menu.map(i => i.category)])].map(c => <Pressable key={c} onPress={() => setCategory(c)} style={[styles.chip, category === c && styles.chipActive, category === c && { backgroundColor: colors.accent, borderColor: colors.accent }]}><Text style={[styles.chipText, category === c && styles.chipTextActive]}>{c}</Text></Pressable>)}</ScrollView>
+      <Text style={styles.sectionTitle}>Explore menu</Text>
+      {loading ? <ActivityIndicator color={mode === 'dark' ? colors.accent : colors.forest} /> : error ? <View><Text style={styles.error}>{error}</Text><Action title="Retry" onPress={loadMenu} /></View> :
+        <View style={styles.grid}>{shown.map((item, index) => <View key={item.id} style={styles.card}><EnterAnimation reduced={reducedMotion} delay={Math.min(index, 5) * 35}><FoodPhoto item={item} /><View style={styles.cardBody}><Text style={styles.category}>{item.category}</Text><Text style={styles.itemName}>{item.name}</Text><Text style={styles.price}>{rupees(item.price)}</Text><Stepper item={item} /></View></EnterAnimation></View>)}</View>}
+      {!loading && !error && !shown.length && <Text style={styles.sub}>No matching items.</Text>}
+    </ScrollView>}
+    {tab === 'cart' && <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: 20 + navHeight + 16 }]}>
+      {!lines.length ? <Text style={styles.sub}>Your cart is empty. Add food from the menu.</Text> : <>
+        {lines.map(item => <View key={item.id} style={styles.cartRow}><View style={styles.flex}><Text style={styles.itemName}>{item.name}</Text><Text style={styles.sub}>{rupees(item.price)} each</Text></View><Stepper item={item} /></View>)}
+        <View style={styles.total}><Text style={styles.sectionTitle}>Total</Text><Text style={styles.sectionTitle}>{rupees(total)}</Text></View>
+        <Text style={styles.sub}>Cash at billing counter · Your order goes to the kitchens after payment is confirmed.</Text>
+        <Action title={busy ? 'Placing order…' : 'Place order · ' + rupees(total)} disabled={busy} onPress={placeOrder} />
+      </>}
+    </ScrollView>}
+    {tab === 'orders' && <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: 20 + navHeight + 16 }]} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={pullRefresh} tintColor={mode === 'dark' ? colors.accent : colors.forest} colors={[colors.forest]} />}>
+      {!orders.length && <Text style={styles.sub}>Orders placed in this session will appear here.</Text>}
+      {orders.map(o => <View key={o.id} style={styles.orderCard}><View style={styles.total}><Text style={styles.sectionTitle}>#{o.number}</Text><Text style={styles.status}>{o.status}</Text></View>
+        {o.items.map(i => <Text key={i.id} style={styles.sub}>{i.quantity} × {i.name}</Text>)}
+        <Text style={styles.price}>{rupees(o.total)} · {o.payment}</Text>
+        {!!readyEstimate(o) && <Text style={styles.sub}>Estimated ready: {readyEstimate(o)}</Text>}
+        {o.transactionId && <Text style={styles.note}>Transaction ID: {o.transactionId}</Text>}
+        {o.payment === 'Pending' && <Text style={styles.note}>Show this order number at the billing counter to pay.</Text>}
+      </View>)}
+    </ScrollView>}
+    {tab === 'settings' && <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: 20 + navHeight + 16 }]}>
+      <View style={styles.orderCard}>
+        <View style={styles.profileRow}>
+          <View style={[styles.profileAvatar, { backgroundColor: colors.accent }]}><Text style={[styles.profileAvatarText, { color: readableOn(colors.accent) }]}>{student?.name.split(' ').map(n => n[0]).join('').slice(0, 2)}</Text></View>
+          <View style={styles.flex}>
+            <Text style={styles.itemName}>{student?.name || 'Student'}</Text>
+            <Text style={styles.sub}>{student ? student.id + ' · ' + student.department + ' · Year ' + student.year : studentId}</Text>
+          </View>
+        </View>
+        <Pressable accessibilityRole="button" onPress={switchStudent} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}>
+          <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Switch student ID</Text>
+        </Pressable>
+      </View>
+
+      <View style={styles.orderCard}>
+        <View style={styles.total}>
+          <Text style={styles.sectionTitle}>Transactions</Text>
+          {spendingLoading && <ActivityIndicator size="small" color={mode === 'dark' ? colors.accent : colors.forest} />}
+        </View>
+        <Text style={styles.note}>Track how much you have spent in the canteen.</Text>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+          {([['today', 'Today'], ['7d', '7 days'], ['30d', '30 days'], ['all', 'All time'], ['custom', 'Custom']] as const).map(([key, label]) => {
+            const active = spendingRange === key;
+            return <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: active }}
+              onPress={() => { setSpendingRange(key); setShowAllSpending(false); setSpendingError(''); }}
+              style={[styles.chip, active && styles.chipActive, active && { backgroundColor: colors.accent, borderColor: colors.accent }]}>
+              <Text style={[styles.chipText, active && styles.chipTextActive, active && { color: readableOn(colors.accent) }]}>{label}</Text>
+            </Pressable>;
+          })}
+        </ScrollView>
+        {spendingRange === 'custom' && <View style={styles.customRangeBox}>
+          <View style={styles.dateRow}>
+            <View style={styles.flex}>
+              <Text style={styles.note}>From (YYYY-MM-DD)</Text>
+              <TextInput value={customFrom} onChangeText={setCustomFrom} placeholder="2026-12-01" placeholderTextColor="#89988e" keyboardType="numbers-and-punctuation" maxLength={10} style={styles.input} />
+            </View>
+            <View style={styles.flex}>
+              <Text style={styles.note}>To (YYYY-MM-DD)</Text>
+              <TextInput value={customTo} onChangeText={setCustomTo} placeholder={shiftDays(0)} placeholderTextColor="#89988e" keyboardType="numbers-and-punctuation" maxLength={10} style={styles.input} />
+            </View>
+          </View>
+          <View style={styles.dateActions}>
+            <Pressable accessibilityRole="button" onPress={() => setCustomTo(shiftDays(0))} style={[styles.outlineButton, styles.flex, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}>
+              <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Set To: Today</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" onPress={() => { setShowAllSpending(false); loadSpending('custom', customFrom, customTo); }} style={[styles.action, styles.applyRangeButton, { backgroundColor: colors.forest }]}>
+              <Text style={[styles.actionText, { color: readableOn(colors.forest) }]}>Show total</Text>
+            </Pressable>
+          </View>
+        </View>}
+        {!!spendingError && <Text style={styles.error}>{spendingError}</Text>}
+        {spending && <View style={[styles.spendingBox, { backgroundColor: colors.forest }]}>
+          <Text style={[styles.heroKicker, { color: colors.accent }]}>
+            {spending.from && spending.to ? (spending.from === spending.to ? shortDate(spending.from) : shortDate(spending.from) + ' – ' + shortDate(spending.to)) : spending.from ? 'From ' + shortDate(spending.from) : spending.to ? 'Up to ' + shortDate(spending.to) : 'All orders'}
+          </Text>
+          <Text style={[styles.spendingAmount, { color: readableOn(colors.forest) }]}>{rupees(spending.summary.totalSpent)}</Text>
+          <Text style={[styles.spendingSub, { color: readableOn(colors.forest) }]}>
+            {spending.summary.paidCount} {spending.summary.paidCount === 1 ? 'paid order' : 'paid orders'} · {spending.summary.itemCount} {spending.summary.itemCount === 1 ? 'item' : 'items'}
+          </Text>
+          {spending.summary.pendingCount > 0 && <Text style={[styles.spendingPending, { color: colors.accent }]}>
+            Pending at counter: {rupees(spending.summary.pendingTotal)} ({spending.summary.pendingCount})
+          </Text>}
+        </View>}
+        {spending && spending.orders.length > 0 && <View style={styles.spendingList}>
+          {(showAllSpending ? spending.orders : spending.orders.slice(0, 5)).map(o => <View key={o.id} style={[styles.spendingRow, { borderTopColor: mode === 'dark' ? '#3a3f48' : '#e5eae0' }]}>
+            <View style={styles.flex}>
+              <Text style={[styles.spendingRowTitle, { color: mode === 'dark' ? '#f1f3f6' : '#21332c' }]}>#{o.number} · {shortDate(o.paidAt || o.createdAt)}</Text>
+              <Text style={styles.note}>{o.payment} · {o.items.reduce((n, i) => n + i.quantity, 0)} items</Text>
+            </View>
+            <Text style={[styles.price, o.payment !== 'Paid' && styles.spendingUnpaid]}>{rupees(o.total)}</Text>
+          </View>)}
+          {spending.orders.length > 5 && <Pressable accessibilityRole="button" onPress={() => setShowAllSpending(v => !v)} style={styles.showMoreButton}>
+            <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? colors.accent : colors.forest }]}>
+              {showAllSpending ? 'Show fewer' : 'Show all ' + spending.orders.length + ' orders'}
+            </Text>
+          </Pressable>}
+        </View>}
+        {spending && spending.orders.length === 0 && !spendingLoading && <Text style={styles.note}>No orders found in this date range.</Text>}
+      </View>
+
+      <View style={styles.orderCard}>
+        <Text style={styles.sectionTitle}>Appearance</Text>
+        <Text style={styles.label}>Display mode</Text>
+        <View style={styles.segmentRow}>
+          {([['system', 'System'], ['light', 'Light'], ['dark', 'Dark']] as const).map(([value, label]) => {
+            const active = prefs.mode === value;
+            return <Pressable key={value} accessibilityRole="button" accessibilityState={{ selected: active }} onPress={() => updatePrefs({ mode: value })}
+              style={[styles.segment, active && { backgroundColor: colors.forest, borderColor: colors.forest }]}>
+              <Text style={[styles.segmentText, active && { color: readableOn(colors.forest), fontWeight: '800' }]}>{label}</Text>
+            </Pressable>;
+          })}
+        </View>
+        <Text style={styles.note}>
+          {prefs.mode === 'system'
+            ? 'Following your device appearance (' + (systemScheme === 'dark' ? 'Dark' : 'Light') + ').'
+            : 'Personal override for ' + studentId + '. Does not change the dashboard.'}
+        </Text>
+
+        <Text style={styles.note}>Color themes are managed by the canteen.</Text>
+        {!!prefsStatus && <Text style={styles.note}>{prefsStatus}</Text>}
+      </View>
+
+      <View style={styles.orderCard}>
+        <Text style={styles.sectionTitle}>Accessibility</Text>
+        <View style={styles.settingRow}>
+          <View style={styles.flex}>
+            <Text style={styles.itemName}>Reduce animations</Text>
+            <Text style={styles.note}>{deviceReducedMotion ? 'Enabled by your device settings.' : 'Use simpler transitions throughout the app.'}</Text>
+          </View>
+          <Switch
+            value={prefs.reduceMotion || deviceReducedMotion}
+            disabled={deviceReducedMotion}
+            onValueChange={value => updatePrefs({ reduceMotion: value })}
+            trackColor={{ false: '#c6cdc2', true: colors.forest }}
+            thumbColor={mode === 'dark' ? '#f1f3f6' : '#ffffff'}
+          />
+        </View>
+      </View>
+
+      <View style={styles.orderCard}>
+        <Text style={styles.sectionTitle}>Pickup & connection</Text>
+        <Pressable accessibilityRole="button" onPress={() => setScannerOpen(true)} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}>
+          <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Scan pickup receipt QR</Text>
+        </Pressable>
+        <View style={styles.settingMeta}>
+          <Text style={styles.note}>Canteen: {name}</Text>
+          <Text style={styles.note}>Server: {API}</Text>
+        </View>
+        <Action title="Refresh menu & settings" onPress={async () => {
+          setPrefsStatus('Refreshing…');
+          try { await Promise.all([loadMenu(), refreshBrand(), loadSpending()]); setPrefsStatus('Menu, settings and spending updated.'); }
+          catch { setPrefsStatus('Could not reach the canteen server.'); }
+        }} />
+      </View>
+    </ScrollView>}
+    {tab === 'menu' && count > 0 && <View style={styles.floatingCart} onLayout={event => setCartBarHeight(event.nativeEvent.layout.height)}><CartMotionBar count={count} total={total} reduced={reducedMotion} glass={glassNavigation} onPress={() => setTab('cart')} /></View>}
+    <View style={[styles.nav, styles.floatingNav, glassNavigation && styles.transparentNav]} onLayout={event => setNavHeight(event.nativeEvent.layout.height)}>
+      {glassNavigation && <GlassView pointerEvents="none" glassEffectStyle="regular" colorScheme={mode} style={StyleSheet.absoluteFill} />}
+    {(['menu','cart','orders','settings'] as Tab[]).map((t, i) => <Pressable key={t} onPress={() => selectTab(t)} style={styles.navItem}>
+      {t === 'cart' ? <CartIcon active={tab === t} /> : t === 'settings' ? <SettingsIcon active={tab === t} /> : <Text style={[styles.navGlyph, tab === t && styles.navActive]}>{['▦','','◷',''][i]}</Text>}
+      <Text style={[styles.navLabel, tab === t && styles.navActive]}>{t === 'menu' ? 'Home' : t === 'cart' && count ? 'Cart (' + count + ')' : t[0].toUpperCase() + t.slice(1)}</Text>
+    </Pressable>)}</View>
+    {scannerOpen && <PickupScanner studentId={studentId} reducedMotion={reducedMotion} onClose={() => setScannerOpen(false)} onCollected={order => {
+      setOrders(current => [order, ...current.filter(o => o.id !== order.id)]); setScannerOpen(false); setTab('orders');
+    }} />}
+  </SafeAreaView>;
+}
+const baseStyles = StyleSheet.create({
+  safe: { flex: 1, backgroundColor: '#f5f6f1', paddingTop: Platform.OS === 'android' ? 24 : 0 },
+  flex: { flex: 1 },
+  login: { flex: 1, justifyContent: 'center', padding: 28, gap: 14 },
+  brandMark: { width: 62, height: 62, borderRadius: 19, backgroundColor: '#d9f28a', alignItems: 'center', justifyContent: 'center', marginBottom: 12 },
+  brandEmoji: { fontSize: 30 },
+  brandLogo: { width: 54, height: 54, borderRadius: 14 },
+  brandHeader: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 9 },
+  headerLogo: { width: 34, height: 34, borderRadius: 8 },
+  eyebrow: { color: '#56735e', fontSize: 10, fontWeight: '800', letterSpacing: 1.8 },
+  loginTitle: { color: '#21332c', fontSize: 39, fontWeight: '800', letterSpacing: -1.8, lineHeight: 44 },
+  sub: { color: '#65736b', fontSize: 15, lineHeight: 22 },
+  label: { color: '#21332c', fontSize: 14, fontWeight: '700', marginTop: 10 },
+  input: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#dbe2d7', borderRadius: 12, paddingHorizontal: 15, paddingVertical: 12, fontSize: 15, color: '#21332c' },
+  action: { backgroundColor: '#183c32', borderRadius: 12, padding: 15, alignItems: 'center', marginTop: 8 },
+  actionText: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  disabled: { opacity: 0.5 },
+  note: { color: '#65736b', fontSize: 12, lineHeight: 18 },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20, paddingVertical: 16, backgroundColor: '#fafbf7', borderBottomWidth: 1, borderBottomColor: '#dfe4db' },
+  title: { color: '#21332c', fontSize: 29, fontWeight: '800', letterSpacing: -1, marginTop: 4 },
+  avatar: { width: 40, height: 40, borderRadius: 20, backgroundColor: '#dce9cf', alignItems: 'center', justifyContent: 'center' },
+  avatarText: { color: '#274732', fontWeight: '800' },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 9 },
+  scanHeader: { justifyContent: 'center', minHeight: 112, paddingTop: 56, paddingBottom: 16 },
+  scanTitle: { color: '#21332c', fontSize: 24, fontWeight: '800', letterSpacing: -0.8, textAlign: 'center' },
+  backButton: { position: 'absolute', left: 20, transform: [{ translateY: 10 }], paddingHorizontal: 12, paddingVertical: 9, borderRadius: 20, backgroundColor: '#dce9cf' },
+  backText: { color: '#274732', fontSize: 15, fontWeight: '700' },
+  scanIcon: { width: 20, height: 20 },
+  scanCorner: { position: 'absolute', width: 7, height: 7, borderColor: '#274732' },
+  scanTL: { top: 0, left: 0, borderTopWidth: 4, borderLeftWidth: 2, borderTopLeftRadius: 2 },
+  scanTR: { top: 0, right: 0, borderTopWidth: 2, borderRightWidth: 2, borderTopRightRadius: 2 },
+  scanBL: { bottom: 0, left: 0, borderBottomWidth: 2, borderLeftWidth: 2, borderBottomLeftRadius: 2 },
+  scanBR: { bottom: 0, right: 0, borderBottomWidth: 2, borderRightWidth: 2, borderBottomRightRadius: 2 },
+  scanLine: { position: 'absolute', left: 3, right: 3, top: 9, height: 2, backgroundColor: '#274732' },
+  scanScreen: { flex: 1, padding: 20, gap: 16, justifyContent: 'center' },
+  scannerLayer: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, backgroundColor: '#f5f6f1', zIndex: 10, elevation: 10 },
+  cameraFrame: { width: '100%', aspectRatio: 3 / 4, maxHeight: 450, alignSelf: 'center', borderRadius: 20, overflow: 'hidden', backgroundColor: '#183c32' },
+  cameraCurtain: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, backgroundColor: '#183c32' },
+  camera: { flex: 1 },
+  scanOverlay: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, alignItems: 'center', justifyContent: 'center' },
+  scanTarget: { width: 220, height: 220, borderRadius: 16, justifyContent: 'center' },
+  targetCorner: { position: 'absolute', width: 32, height: 32, borderColor: '#d9f28a' },
+  targetTL: { top: 0, left: 0, borderTopWidth: 4, borderLeftWidth: 4, borderTopLeftRadius: 14 },
+  targetTR: { top: 0, right: 0, borderTopWidth: 4, borderRightWidth: 4, borderTopRightRadius: 14 },
+  targetBL: { bottom: 0, left: 0, borderBottomWidth: 4, borderLeftWidth: 4, borderBottomLeftRadius: 14 },
+  targetBR: { bottom: 0, right: 0, borderBottomWidth: 4, borderRightWidth: 4, borderBottomRightRadius: 14 },
+  targetGlow: { position: 'absolute', top: 6, left: 10, right: 10, height: 12, justifyContent: 'flex-end', backgroundColor: '#d9f28a30' },
+  targetLine: { height: 2, backgroundColor: '#d9f28a', opacity: 0.95 },
+  scroll: { padding: 16, gap: 14, paddingBottom: 28 },
+  hero: { backgroundColor: '#183c32', borderRadius: 20, padding: 22, gap: 7 },
+  heroKicker: { color: '#d9f28a', fontSize: 10, fontWeight: '800', letterSpacing: 1.8 },
+  heroTitle: { color: '#fff', fontSize: 27, fontWeight: '800', letterSpacing: -1 },
+  heroSub: { color: '#c4d5c9', fontSize: 14, lineHeight: 20 },
+  chips: { gap: 8, paddingVertical: 3 },
+  chip: { borderWidth: 1, borderColor: '#dbe2d7', borderRadius: 24, paddingHorizontal: 15, paddingVertical: 9, backgroundColor: '#fff' },
+  chipActive: { backgroundColor: '#d9f28a', borderColor: '#d9f28a' },
+  chipText: { color: '#52635a', fontSize: 13, fontWeight: '600' },
+  chipTextActive: { color: '#183c32', fontWeight: '800' },
+  sectionTitle: { color: '#21332c', fontSize: 21, fontWeight: '800', letterSpacing: -0.6 },
+  grid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 12 },
+  card: { width: '48%', backgroundColor: '#fff', borderRadius: 16, borderWidth: 1, borderColor: '#dfe4db', overflow: 'hidden' },
+  photo: { width: '100%', height: 115 },
+  photoFallback: { backgroundColor: '#e3eadc', alignItems: 'center', justifyContent: 'center' },
+  foodEmoji: { fontSize: 42 },
+  cardBody: { padding: 11, gap: 5 },
+  category: { color: '#65736b', fontSize: 11, fontWeight: '600' },
+  itemName: { color: '#21332c', fontSize: 16, fontWeight: '700' },
+  price: { color: '#284b36', fontSize: 16, fontWeight: '800' },
+  add: { borderWidth: 1, borderColor: '#96ad8c', borderRadius: 9, alignItems: 'center', padding: 8, marginTop: 3, backgroundColor: '#f3f7ed' },
+  addText: { color: '#285343', fontWeight: '800', fontSize: 13 },
+  stepper: { flexDirection: 'row', justifyContent: 'space-around', alignItems: 'center', borderRadius: 9, backgroundColor: '#183c32', padding: 7, marginTop: 3 },
+  stepText: { color: '#fff', fontSize: 17, fontWeight: '800', paddingHorizontal: 4 },
+  nav: { flexDirection: 'row', backgroundColor: '#fff', borderTopWidth: 1, borderColor: '#dfe4db', paddingVertical: 9 },
+  floatingNav: { position: 'absolute', left: 16, right: 16, bottom: 20, backgroundColor: '#fff', borderTopWidth: 0, borderRadius: 28, overflow: 'hidden', paddingVertical: 10, zIndex: 3, elevation: 4 },
+  transparentNav: { backgroundColor: 'transparent' },
+  scrollFloating: { paddingBottom: 100 },
+  floatingCart: { position: 'absolute', left: 16, right: 16, bottom: 92, borderRadius: 16, overflow: 'hidden' },
+  cartBar: { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: 'rgba(24,60,50,0.9)', paddingHorizontal: 18, paddingVertical: 12 },
+  cartBarGlass: { backgroundColor: 'transparent', borderRadius: 16, overflow: 'hidden' },
+  cartBarCount: { color: '#c4d5c9', fontSize: 12, fontWeight: '600' },
+  cartBarTotal: { color: '#fff', fontSize: 20, fontWeight: '800' },
+  cartBarButton: { backgroundColor: '#d9f28a', borderRadius: 11, paddingHorizontal: 15, paddingVertical: 13 },
+  cartBarButtonText: { color: '#183c32', fontSize: 14, fontWeight: '800' },
+  pressed: { opacity: 0.8, transform: [{ scale: 0.96 }] },
+  navItem: { flex: 1, alignItems: 'center', gap: 2 },
+  navGlyph: { color: '#89988e', fontSize: 22 },
+  cartIcon: { width: 30, height: 26 },
+  cartHandle: { position: 'absolute', left: 1, top: 4, width: 7, height: 2, borderRadius: 2, transform: [{ rotate: '15deg' }] },
+  cartBasket: { position: 'absolute', left: 7, top: 6, width: 21, height: 12, borderWidth: 2, borderRadius: 2, transform: [{ skewX: '10deg' }] },
+  cartRail: { position: 'absolute', left: 9, top: 19, width: 17, height: 2, borderRadius: 2 },
+  cartWheel: { position: 'absolute', top: 22, width: 4, height: 4, borderRadius: 2 },
+  navLabel: { color: '#65736b', fontSize: 11, fontWeight: '600' },
+  navActive: { color: '#285b3a', fontWeight: '800' },
+  cartRow: { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: '#fff', padding: 14, borderRadius: 14 },
+  total: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 },
+  orderCard: { backgroundColor: '#fff', borderRadius: 16, borderWidth: 1, borderColor: '#dfe4db', padding: 16, gap: 7 },
+  settingsIcon: { width: 26, height: 26 },
+  sliderTrack: { position: 'absolute', left: 2, right: 2, height: 2, borderRadius: 2 },
+  sliderKnob: { position: 'absolute', width: 8, height: 8, borderRadius: 4, borderWidth: 2 },
+  profileRow: { flexDirection: 'row', alignItems: 'center', gap: 14 },
+  profileAvatar: { width: 52, height: 52, borderRadius: 26, alignItems: 'center', justifyContent: 'center' },
+  profileAvatarText: { fontSize: 18, fontWeight: '800' },
+  outlineButton: { borderWidth: 1, borderRadius: 11, paddingVertical: 11, paddingHorizontal: 14, alignItems: 'center', marginTop: 4 },
+  outlineButtonText: { fontSize: 14, fontWeight: '700' },
+  segmentRow: { flexDirection: 'row', gap: 8, marginTop: 4 },
+  segment: { flex: 1, borderWidth: 1, borderColor: '#dbe2d7', borderRadius: 10, paddingVertical: 10, alignItems: 'center', backgroundColor: '#f5f6f1' },
+  segmentText: { color: '#52635a', fontSize: 13, fontWeight: '600' },
+  settingRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  customRangeBox: { gap: 8, marginTop: 2 },
+  dateRow: { flexDirection: 'row', gap: 10 },
+  dateActions: { flexDirection: 'row', gap: 10, alignItems: 'center' },
+  applyRangeButton: { flex: 1, marginTop: 4, paddingVertical: 11, paddingHorizontal: 14 },
+  spendingBox: { borderRadius: 14, padding: 16, gap: 4, marginTop: 4 },
+  spendingAmount: { fontSize: 32, fontWeight: '800', letterSpacing: -1 },
+  spendingSub: { fontSize: 13, fontWeight: '600', opacity: 0.85 },
+  spendingPending: { fontSize: 12, fontWeight: '700', marginTop: 3 },
+  spendingList: { marginTop: 4 },
+  spendingRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 10, borderTopWidth: 1, gap: 10 },
+  spendingRowTitle: { fontSize: 14, fontWeight: '700' },
+  spendingUnpaid: { opacity: 0.65 },
+  showMoreButton: { alignItems: 'center', paddingTop: 10 },
+  settingMeta: { gap: 3, marginTop: 2 },
+  status: { color: '#37643b', backgroundColor: '#e1f1df', paddingHorizontal: 9, paddingVertical: 5, borderRadius: 14, fontSize: 12, fontWeight: '700' },
+  error: { color: '#a3332b', fontSize: 14 }
+});
+
+function readableOn(hex: string) {
+  const rgb = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+  return rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114 > 145 ? '#171717' : '#ffffff';
+}
+function makeBrandStyles(colors: { forest: string; accent: string; bg: string }, dark: boolean): typeof baseStyles {
+  const result = { ...baseStyles };
+  const surfaces = new Set(['header', 'card', 'chip', 'nav', 'floatingNav', 'cartRow', 'orderCard', 'segment']);
+  const text = new Set(['title', 'scanTitle', 'sectionTitle', 'itemName', 'loginTitle', 'sub', 'note', 'category', 'price', 'eyebrow', 'chipText', 'navLabel', 'navGlyph', 'label', 'segmentText']);
+  const primary = new Set(['action', 'hero', 'stepper', 'cartBar', 'cameraFrame', 'cameraCurtain', 'scannerLayer']);
+  const accent = new Set(['brandMark', 'chipActive', 'cartBarButton', 'targetLine', 'targetCorner']);
+  const primaryText = new Set(['actionText', 'heroTitle', 'stepText', 'cartBarTotal']);
+  const accentText = new Set(['chipTextActive', 'cartBarButtonText']);
+  for (const [key, original] of Object.entries(baseStyles)) {
+    const style = { ...original } as Record<string, unknown>;
+    if (dark && surfaces.has(key)) { style.backgroundColor = '#25282e'; if ('borderColor' in style) style.borderColor = '#41454d'; if ('borderBottomColor' in style) style.borderBottomColor = '#41454d'; }
+    if (dark && text.has(key)) style.color = ['sub', 'note', 'category', 'eyebrow', 'navLabel', 'chipText', 'segmentText'].includes(key) ? '#b7bec9' : '#f1f3f6';
+    if (dark && key === 'input') { style.backgroundColor = '#25282e'; style.color = '#f1f3f6'; style.borderColor = '#41454d'; }
+    if (primary.has(key)) style.backgroundColor = colors.forest;
+    if (accent.has(key)) { if ('borderColor' in style) style.borderColor = colors.accent; if (key !== 'targetCorner') style.backgroundColor = colors.accent; }
+    if (primaryText.has(key)) style.color = readableOn(colors.forest);
+    if (accentText.has(key)) style.color = readableOn(colors.accent);
+    if (key === 'safe' || key === 'scannerLayer') style.backgroundColor = colors.bg;
+    if (key === 'navActive' || key === 'price' && !dark) style.color = dark ? colors.accent : colors.forest;
+    (result as Record<string, unknown>)[key] = style;
+  }
+  return result;
+}
