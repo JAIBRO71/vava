@@ -284,10 +284,16 @@ async function printReceipt(id) {
   if (!qr) qr = `<img class="receipt-qr" src="/api/receipt-qr/${esc(order.id)}" alt="Pickup QR">`;
   await printContent(`<h2>CAMPUS CANTEEN</h2><p>PAID RECEIPT</p><h2>#${order.number}</h2><p>${esc(order.studentId)} · ${time(order.createdAt)}</p><hr><ul>${order.items.map(i => `<li>${i.quantity} × ${esc(i.name)} — ${money(i.quantity * i.price)}</li>`).join('')}</ul><hr><h2>Total ${money(order.total)}</h2><p>Payment received</p>${order.transactionId ? `<p>Transaction ID: ${esc(order.transactionId)}</p>` : ''}${qr}<p>Scan after collection</p>`);
 }
-function printTicket(id) {
+async function printTicket(id) {
   const order = state.orders.find(o => o.tickets.some(t => t.id === id)); if (!order) return;
   const ticket = order.tickets.find(t => t.id === id);
-  printContent(`<h2>CAMPUS CANTEEN</h2><p>KITCHEN ORDER TICKET<br>${esc(kitchenName(ticket.kitchenId))}</p><hr><h2>#${order.number}</h2><p>PAID · ${time(order.createdAt)}</p><hr><ul>${ticket.items.map(i => `<li>${i.quantity} × ${esc(i.name)}</li>`).join('')}</ul><hr>`);
+  let qr = '';
+  try {
+    const response = await fetch('/api/ticket-qr/' + encodeURIComponent(ticket.id));
+    if (response.ok) qr = (await response.text()).replace('<svg ', '<svg class="ticket-qr" ');
+  } catch {}
+  if (!qr) qr = `<img class="ticket-qr" src="/api/ticket-qr/${esc(ticket.id)}" alt="Kitchen ticket QR">`;
+  await printContent(qr);
 }
 document.addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b) return;
@@ -321,7 +327,7 @@ document.addEventListener('click', async e => {
     if (b.dataset.pay) { await request(`orders/${b.dataset.pay}/pay`, 'POST'); await refresh(); orderModal(b.dataset.pay); toast('Payment confirmed and kitchen tickets created.'); }
     if (b.dataset.prepare) { await request(`tickets/${b.dataset.prepare}/prepare`, 'POST'); await refresh(); toast('Ticket marked prepared.'); }
     if (b.dataset.collect) { await request(`orders/${b.dataset.collect}/collect`, 'POST'); await refresh(); closeModal(); toast('Order marked collected.'); }
-    if (b.dataset.print) printTicket(b.dataset.print);
+    if (b.dataset.print) await printTicket(b.dataset.print);
     if (b.dataset.receipt) await printReceipt(b.dataset.receipt);
   } catch (err) { toast(err.message); }
 });

@@ -211,8 +211,8 @@ async function api(req, url) {
   fail('Not found', 404);
 }
 const files = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/styles.css': ['styles.css', 'text/css'] };
-function receiptQr(order) {
-  const cells = toQR('canteen-pickup:' + order.id);
+function qrSvg(payload) {
+  const cells = toQR(payload);
   const size = Math.sqrt(cells.length);
   let shape = '';
   for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
@@ -221,6 +221,12 @@ function receiptQr(order) {
   const box = size + 8;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${box * 8}" height="${box * 8}" viewBox="0 0 ${box} ${box}" shape-rendering="crispEdges"><path fill="white" d="M0 0h${box}v${box}H0z"/><path fill="black" d="${shape}"/></svg>`;
 }
+function receiptQr(order) {
+  return qrSvg('canteen-pickup:' + order.id);
+}
+function ticketQr(ticket) {
+  return qrSvg('canteen-ticket:' + ticket.id);
+}
 http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
@@ -228,6 +234,13 @@ http.createServer(async (req, res) => {
       const order = db.orders.find(o => o.id === url.pathname.split('/').at(-1) && o.payment === 'Paid');
       if (!order) fail('Paid receipt not found', 404);
       res.writeHead(200, { 'Content-Type': 'image/svg+xml' }); res.end(receiptQr(order)); return;
+    }
+    if (url.pathname.startsWith('/api/ticket-qr/') && req.method === 'GET') {
+      const ticketId = url.pathname.split('/').at(-1);
+      const order = db.orders.find(o => (o.tickets || []).some(t => t.id === ticketId));
+      const ticket = order?.tickets.find(t => t.id === ticketId);
+      if (!ticket) fail('Kitchen ticket not found', 404);
+      res.writeHead(200, { 'Content-Type': 'image/svg+xml' }); res.end(ticketQr(ticket)); return;
     }
     if (url.pathname.startsWith('/api/')) {
       const result = await api(req, url); res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
