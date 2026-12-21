@@ -293,7 +293,7 @@ async function printTicket(id) {
     if (response.ok) qr = (await response.text()).replace('<svg ', '<svg class="ticket-qr" ');
   } catch {}
   if (!qr) qr = `<img class="ticket-qr" src="/api/ticket-qr/${esc(ticket.id)}" alt="Kitchen ticket QR">`;
-  await printContent(qr);
+  await printContent(`${qr}<ul>${ticket.items.map(i => `<li>${i.quantity} × ${esc(i.name)}</li>`).join('')}</ul>`);
 }
 document.addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b) return;

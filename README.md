@@ -13,7 +13,7 @@ Everything runs on one computer and stores data in local JSON files. There is no
 
 - Menu and stock management, including item photos and kitchen assignment
 - Cash billing counter, paid receipts, and receipts with a pickup QR code
-- Separate kitchen tickets, with orders becoming ready once every ticket is prepared; printing a kitchen ticket outputs only its QR code
+- Separate kitchen tickets, with orders becoming ready once every ticket is prepared; printing a kitchen ticket outputs its QR code and the list of items
 - Payment reports
 - Theme selection, including seasonal packs and custom packs, with independent dashboard display mode
 - Display mode options: light and dark
