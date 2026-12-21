@@ -218,7 +218,8 @@ function receiptQr(order) {
   for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
     if (cells[y * size + x]) shape += `M${x + 4} ${y + 4}h1v1h-1z`;
   }
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size + 8} ${size + 8}" shape-rendering="crispEdges"><path fill="white" d="M0 0h${size + 8}v${size + 8}H0z"/><path fill="black" d="${shape}"/></svg>`;
+  const box = size + 8;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${box * 8}" height="${box * 8}" viewBox="0 0 ${box} ${box}" shape-rendering="crispEdges"><path fill="white" d="M0 0h${box}v${box}H0z"/><path fill="black" d="${shape}"/></svg>`;
 }
 http.createServer(async (req, res) => {
   try {

@@ -274,9 +274,15 @@ async function printContent(content, report = false) {
   window.print();
 }
 window.addEventListener('afterprint', () => { document.querySelector('#print-root').innerHTML = ''; });
-function printReceipt(id) {
+async function printReceipt(id) {
   const order = state.orders.find(o => o.id === id && o.payment === 'Paid'); if (!order) return;
-  printContent(`<h2>CAMPUS CANTEEN</h2><p>PAID RECEIPT</p><h2>#${order.number}</h2><p>${esc(order.studentId)} · ${time(order.createdAt)}</p><hr><ul>${order.items.map(i => `<li>${i.quantity} × ${esc(i.name)} — ${money(i.quantity * i.price)}</li>`).join('')}</ul><hr><h2>Total ${money(order.total)}</h2><p>Payment received</p>${order.transactionId ? `<p>Transaction ID: ${esc(order.transactionId)}</p>` : ''}<img class="receipt-qr" src="/api/receipt-qr/${esc(order.id)}" alt="Pickup QR"><p>Scan after collection</p>`);
+  let qr = '';
+  try {
+    const response = await fetch('/api/receipt-qr/' + encodeURIComponent(order.id));
+    if (response.ok) qr = (await response.text()).replace('<svg ', '<svg class="receipt-qr" ');
+  } catch {}
+  if (!qr) qr = `<img class="receipt-qr" src="/api/receipt-qr/${esc(order.id)}" alt="Pickup QR">`;
+  await printContent(`<h2>CAMPUS CANTEEN</h2><p>PAID RECEIPT</p><h2>#${order.number}</h2><p>${esc(order.studentId)} · ${time(order.createdAt)}</p><hr><ul>${order.items.map(i => `<li>${i.quantity} × ${esc(i.name)} — ${money(i.quantity * i.price)}</li>`).join('')}</ul><hr><h2>Total ${money(order.total)}</h2><p>Payment received</p>${order.transactionId ? `<p>Transaction ID: ${esc(order.transactionId)}</p>` : ''}${qr}<p>Scan after collection</p>`);
 }
 function printTicket(id) {
   const order = state.orders.find(o => o.tickets.some(t => t.id === id)); if (!order) return;
@@ -316,7 +322,7 @@ document.addEventListener('click', async e => {
     if (b.dataset.prepare) { await request(`tickets/${b.dataset.prepare}/prepare`, 'POST'); await refresh(); toast('Ticket marked prepared.'); }
     if (b.dataset.collect) { await request(`orders/${b.dataset.collect}/collect`, 'POST'); await refresh(); closeModal(); toast('Order marked collected.'); }
     if (b.dataset.print) printTicket(b.dataset.print);
-    if (b.dataset.receipt) printReceipt(b.dataset.receipt);
+    if (b.dataset.receipt) await printReceipt(b.dataset.receipt);
   } catch (err) { toast(err.message); }
 });
 document.addEventListener('submit', async e => {

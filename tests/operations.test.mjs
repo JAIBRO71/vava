@@ -65,7 +65,9 @@ test('menu, cash payment and separate kitchen tickets', async () => {
     assert.match(paid.transactionId, /^TXN-[0-9a-f-]{36}$/);
     const qr = await fetch(`http://127.0.0.1:${port}/api/receipt-qr/${paid.id}`);
     assert.equal(qr.status, 200);
-    assert.match(await qr.text(), /<svg/);
+    const qrSvg = await qr.text();
+    assert.match(qrSvg, /<svg[^>]*width="\d+"[^>]*height="\d+"/);
+    assert.match(qrSvg, /<path fill="black"/);
     assert.deepEqual(paid.tickets.map(t => t.kitchenId), [1, 2]);
     const after = (await call('state')).result;
     assert.equal(after.menu.find(i => i.id === first.id).stock, first.stock - 2);
