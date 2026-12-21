@@ -42,7 +42,7 @@ npx expo start --lan        # restart with -c after adding native packages
   `Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -in 8081,3001 }`
 - Phone must be on the **same Wi-Fi** as the PC (guest Wi-Fi/AP isolation or VPN will block it).
 - If the phone can open `http://<PC-IP>:3001/api/settings` in Chrome but the app can't connect, restart Expo with `-c` so `.env.local` is reloaded.
-- Native package changes (e.g. `@react-native-async-storage/async-storage`) require restarting Metro + reloading the app; Fast Refresh is not enough.
+- Native package changes (e.g. `@react-native-async-storage/async-storage`, `expo-notifications`) require restarting Metro (`npx expo start -c --lan`) and reloading the app; Fast Refresh is not enough.
 
 ## Verify changes
 
@@ -65,6 +65,8 @@ npx tsc --noEmit                # from mobile/
 - Dashboard themes only come from settings; student app takes colours from settings and only chooses `mode`.
 - Dashboard mode (`dashboardMode`) is independent from student mode (`mode`). Student prefs never change settings.
 - Student device theme memory: AsyncStorage key `campus-canteen.device-prefs.v1`, loaded before first render, persisted on every setPrefs, not cleared by logout / Switch student ID. Server pref loads after login and updates device storage.
+- Remembered login: AsyncStorage key `campus-canteen.last-student.v1`, restored on launch; only "Switch student ID" removes it.
+- Order-ready alerts: `expo-notifications` local notification on status transition to `Ready` during polling (app must be open).
 - Settings spending card label is **"Transaction history"**.
 - No auth/passwords — student ID lookup is demo-only.
 

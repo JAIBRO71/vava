@@ -4,6 +4,7 @@ import { StatusBar } from 'expo-status-bar';
 import { GlassView, isGlassEffectAPIAvailable, isLiquidGlassAvailable } from 'expo-glass-effect';
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Notifications from 'expo-notifications';
 
 type MenuItem = { id: string; name: string; price: number; stock: number; category: string; kitchenId: number; image?: string };
 type Order = { id: string; number: number; studentId: string; total: number; payment: string; transactionId?: string; status: string; createdAt?: string; paidAt?: string; estimatedMinutes?: number; estimatedReadyAt?: string; items: (MenuItem & { quantity: number })[] };
@@ -33,6 +34,42 @@ type Tab = 'menu' | 'cart' | 'orders' | 'settings';
 type StudentPrefs = { mode: 'system' | 'light' | 'dark'; reduceMotion: boolean };
 const defaultStudentPrefs: StudentPrefs = { mode: 'system', reduceMotion: false };
 const DEVICE_PREFS_KEY = 'campus-canteen.device-prefs.v1';
+const LAST_STUDENT_KEY = 'campus-canteen.last-student.v1';
+const ORDER_CHANNEL_ID = 'orders';
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({ shouldShowBanner: true, shouldShowList: true, shouldPlaySound: true, shouldSetBadge: false })
+});
+async function ensureNotificationPermission() {
+  try {
+    if (Platform.OS === 'android') {
+      await Notifications.setNotificationChannelAsync(ORDER_CHANNEL_ID, {
+        name: 'Order updates',
+        importance: Notifications.AndroidImportance.HIGH,
+        sound: 'default',
+        vibrationPattern: [0, 250, 250, 250]
+      });
+    }
+    const current = await Notifications.getPermissionsAsync();
+    if (current.granted || current.ios?.status === Notifications.IosAuthorizationStatus.PROVISIONAL) return true;
+    if (!current.canAskAgain) return false;
+    const requested = await Notifications.requestPermissionsAsync();
+    return requested.granted || requested.ios?.status === Notifications.IosAuthorizationStatus.PROVISIONAL;
+  } catch { return false; }
+}
+async function notifyOrderReady(order: Order) {
+  try {
+    if (!(await ensureNotificationPermission())) return;
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: 'Order #' + order.number + ' is ready for pickup',
+        body: 'Show your receipt QR at the counter to collect your food.',
+        data: { orderId: order.id },
+        sound: 'default'
+      },
+      trigger: Platform.OS === 'android' ? { channelId: ORDER_CHANNEL_ID } : null
+    });
+  } catch {}
+}
 function normalizePrefs(value: unknown): StudentPrefs {
   const raw = (value && typeof value === 'object' ? value : {}) as { mode?: unknown; reduceMotion?: unknown };
   return {
@@ -273,6 +310,7 @@ export default function App() {
   const systemScheme = useColorScheme();
   const [brand, setBrand] = useState<BrandSettings>(defaultBrand);
   const [prefs, setPrefsState] = useState<StudentPrefs>(defaultStudentPrefs);
+  const [initialStudent, setInitialStudent] = useState<DemoStudent | null>(null);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const prefsRef = useRef(prefs);
   const setPrefs = useCallback<React.Dispatch<React.SetStateAction<StudentPrefs>>>(value => {
@@ -283,15 +321,32 @@ export default function App() {
   }, []);
   useEffect(() => {
     let active = true;
-    AsyncStorage.getItem(DEVICE_PREFS_KEY)
-      .then(raw => {
-        if (!active || !raw) return;
-        const next = normalizePrefs(JSON.parse(raw));
-        prefsRef.current = next;
-        setPrefsState(next);
-      })
-      .catch(() => {})
-      .finally(() => { if (active) setPrefsLoaded(true); });
+    Promise.all([
+      AsyncStorage.getItem(DEVICE_PREFS_KEY).catch(() => null),
+      AsyncStorage.getItem(LAST_STUDENT_KEY).catch(() => null)
+    ]).then(([rawPrefs, rawStudent]) => {
+      if (!active) return;
+      if (rawPrefs) {
+        try {
+          const next = normalizePrefs(JSON.parse(rawPrefs));
+          prefsRef.current = next;
+          setPrefsState(next);
+        } catch {}
+      }
+      if (rawStudent) {
+        try {
+          const saved = JSON.parse(rawStudent) as Partial<DemoStudent>;
+          if (saved && typeof saved.id === 'string' && saved.id && typeof saved.name === 'string' && saved.name) {
+            setInitialStudent({
+              id: saved.id,
+              name: saved.name,
+              department: typeof saved.department === 'string' ? saved.department : '',
+              year: Number(saved.year) || 1
+            });
+          }
+        } catch {}
+      }
+    }).finally(() => { if (active) setPrefsLoaded(true); });
     return () => { active = false; };
   }, []);
   const refreshBrand = useCallback(async () => {
@@ -307,9 +362,9 @@ export default function App() {
   }, []);
   const contextValue = useMemo(() => ({ brand, prefs }), [brand, prefs]);
   if (!prefsLoaded) return <View style={{ flex: 1, backgroundColor: systemScheme === 'dark' ? '#16181c' : '#f5f6f1' }} />;
-  return <BrandContext.Provider value={contextValue}><CampusApp prefs={prefs} setPrefs={setPrefs} refreshBrand={refreshBrand} /></BrandContext.Provider>;
+  return <BrandContext.Provider value={contextValue}><CampusApp prefs={prefs} setPrefs={setPrefs} refreshBrand={refreshBrand} initialStudent={initialStudent} /></BrandContext.Provider>;
 }
-function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; setPrefs: React.Dispatch<React.SetStateAction<StudentPrefs>>; refreshBrand: () => Promise<void> }) {
+function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: StudentPrefs; setPrefs: React.Dispatch<React.SetStateAction<StudentPrefs>>; refreshBrand: () => Promise<void>; initialStudent: DemoStudent | null }) {
   const { name, logo, systemScheme, colors, styles, mode } = useBrand();
   const [cartBarHeight, setCartBarHeight] = useState(80);
   const [navHeight, setNavHeight] = useState(72);
@@ -324,7 +379,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
   const [spendingError, setSpendingError] = useState('');
   const [showAllSpending, setShowAllSpending] = useState(false);
   const glassNavigation = Platform.OS === 'ios' && isGlassEffectAPIAvailable() && isLiquidGlassAvailable();
-  const [student, setStudent] = useState<DemoStudent | null>(null);
+  const [student, setStudent] = useState<DemoStudent | null>(initialStudent);
   const studentId = student?.id || '';
   const [entry, setEntry] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
@@ -342,6 +397,8 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
   const [ordersError, setOrdersError] = useState('');
   const [orderFilter, setOrderFilter] = useState<OrderFilter>('all');
   const [today, setToday] = useState(() => shiftDays(0));
+  const [alertStatus, setAlertStatus] = useState('');
+  const previousOrderStatus = useRef<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -354,7 +411,11 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
   async function enterDemo() {
     if (!entry.trim() || loginBusy) return;
     setLoginBusy(true); setLoginError('');
-    try { setStudent(await api<DemoStudent>('demo-students/lookup', 'POST', { studentId: entry.trim() })); }
+    try {
+      const found = await api<DemoStudent>('demo-students/lookup', 'POST', { studentId: entry.trim() });
+      setStudent(found);
+      AsyncStorage.setItem(LAST_STUDENT_KEY, JSON.stringify(found)).catch(() => {});
+    }
     catch (e) { setLoginError(e instanceof Error ? e.message : 'Could not reach the test directory.'); }
     finally { setLoginBusy(false); }
   }
@@ -420,6 +481,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
     }
   }
   function switchStudent() {
+    AsyncStorage.removeItem(LAST_STUDENT_KEY).catch(() => {});
     setStudent(null); setEntry(''); setLoginError(''); setCart({}); setOrders([]);
     setOrdersLoading(false); setOrdersError(''); setOrderFilter('all');
     setPrefsStatus(''); setSpending(null); setSpendingError(''); setSpendingRange('today'); setShowAllSpending(false); setTab('menu');
@@ -450,15 +512,24 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
     return data.orders;
   }, []);
   useEffect(() => {
-    if (!studentId) { setOrders([]); setOrdersError(''); setOrdersLoading(false); return; }
+    if (!studentId) { previousOrderStatus.current = {}; setOrders([]); setOrdersError(''); setOrdersLoading(false); return; }
     let active = true;
+    previousOrderStatus.current = {};
     setOrders([]);
     setOrdersError('');
+    ensureNotificationPermission();
     const refresh = async (showSpinner: boolean) => {
       if (showSpinner) setOrdersLoading(true);
       try {
         const list = await loadTodayOrders(studentId, today);
-        if (active) { setOrders(list); setOrdersError(''); }
+        if (!active) return;
+        const previous = previousOrderStatus.current;
+        for (const order of list) {
+          const old = previous[order.id];
+          if (order.status === 'Ready' && old && old !== 'Ready' && old !== 'Collected') void notifyOrderReady(order);
+        }
+        previousOrderStatus.current = Object.fromEntries(list.map(order => [order.id, order.status]));
+        setOrders(list); setOrdersError('');
       } catch (e) {
         if (active) setOrdersError(e instanceof Error ? e.message : 'Could not load today\'s orders.');
       } finally {
@@ -578,6 +649,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
         <Pressable accessibilityRole="button" onPress={switchStudent} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}>
           <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Switch student ID</Text>
         </Pressable>
+        <Text style={styles.note}>You stay signed in on this device until you switch student ID.</Text>
       </View>
 
       <View style={styles.orderCard}>
@@ -690,6 +762,14 @@ function CampusApp({ prefs, setPrefs, refreshBrand }: { prefs: StudentPrefs; set
         <Pressable accessibilityRole="button" onPress={() => setScannerOpen(true)} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}>
           <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Scan pickup receipt QR</Text>
         </Pressable>
+        <Pressable accessibilityRole="button" onPress={async () => {
+          const granted = await ensureNotificationPermission();
+          setAlertStatus(granted ? 'Order-ready alerts are on.' : 'Notifications are blocked. Allow them in your phone settings.');
+        }} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}>
+          <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Enable order-ready alerts</Text>
+        </Pressable>
+        {!!alertStatus && <Text style={styles.note}>{alertStatus}</Text>}
+        <Text style={styles.note}>You get an alert when a paid order becomes ready while the app is open.</Text>
         <View style={styles.settingMeta}>
           <Text style={styles.note}>Canteen: {name}</Text>
           <Text style={styles.note}>Server: {API}</Text>

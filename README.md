@@ -20,10 +20,11 @@ Everything runs on one computer and stores data in local JSON files. There is no
 
 **Student app**
 
-- Demo student ID sign-in (no password; IDs are checked against `fixtures/students.json`)
+- Demo student ID sign-in (no password; IDs are checked against `fixtures/students.json`); the last signed-in student stays remembered on the device until Switch student ID is used
 - Menu, search, categories, item detail, and cart
 - Cash checkout: orders appear as pending at the billing counter and reach kitchens after payment
 - Live order status polling with an estimated ready time; the Orders tab shows every order placed that calendar day, starts fresh (empty) on the next day, and can be filtered by status (Pending, Preparing, Ready, Collected)
+- Local order-ready notification when a paid order becomes Ready while the app is open
 - Pickup QR scanner using the phone camera to collect an order
 - Transaction history with Today, 7 days, 30 days, All time, and custom date ranges
 - Display mode (System / Light / Dark) that is remembered on the device across restarts
