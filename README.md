@@ -1,26 +1,90 @@
 # Campus Canteen Operations
 
-Phase 1 is a local, working canteen operations website. It includes menu and stock management, cash billing, paid receipts, and separate kitchen tickets.
+A local campus canteen prototype with two parts:
+
+- a canteen operations dashboard (Node.js HTTP server + vanilla HTML/CSS/JS)
+- an Expo student app in `mobile/` (Android and iOS)
+
+Everything runs on one computer and stores data in local JSON files. There is no cloud service or external database.
+
+## What works
+
+**Dashboard**
+
+- Menu and stock management, including item photos and kitchen assignment
+- Cash billing counter, paid receipts, and receipts with a pickup QR code
+- Separate kitchen tickets, with orders becoming ready once every ticket is prepared
+- Payment reports
+- Theme selection, including seasonal packs and custom packs, with independent dashboard display mode
+- Display mode options: light and dark
+
+**Student app**
+
+- Demo student ID sign-in (no password; IDs are checked against `fixtures/students.json`)
+- Menu, search, categories, item detail, and cart
+- Cash checkout: orders appear as pending at the billing counter and reach kitchens after payment
+- Live order status polling with an estimated ready time
+- Pickup QR scanner using the phone camera to collect an order
+- Transaction history with Today, 7 days, 30 days, All time, and custom date ranges
+- Display mode (System / Light / Dark) that is remembered on the device across restarts
+- Reduce-motion preference
+- Theme colours are controlled only by the dashboard; students cannot change them
 
 ## Run locally
 
-Install Node.js 20 or newer, then run
+Install Node.js 20 or newer, then:
 
 ```powershell
+npm install
 npm start
 ```
 
-Open http://localhost:3000. No package installation is required. The first run creates sample data in `data/canteen.json`. Changes persist there. Set `PORT` to change the port.
+Open http://localhost:3000. The first run creates sample data in `data/canteen.json`, and changes persist there.
+
+Environment variables:
+
+- `PORT` — defaults to `3000`
+- `HOST` — defaults to `127.0.0.1` (loopback only)
+- `CANTEEN_DATA_DIR` — data directory, defaults to `data/`
+
+To let a phone reach the backend, bind to all interfaces on a fixed port:
+
+```powershell
+$env:PORT='3001'; $env:HOST='0.0.0.0'; $env:CANTEEN_DATA_DIR='D:\fsd project\data\phone-demo'; node server.mjs
+```
+
+## Student app
+
+Start the backend as above, then in a second terminal:
+
+```powershell
+Set-Location mobile
+npm install
+npx expo start --lan
+```
+
+Open the project in Expo Go by scanning the QR code, or by entering `exp://<PC-LAN-IP>:8081` manually.
+
+- The phone and the computer must be on the same Wi-Fi network.
+- Set `EXPO_PUBLIC_API_URL` in `mobile/.env.local` to the backend address reachable from the phone, for example `http://10.0.0.128:3001`.
+- Without that variable, the Android emulator defaults to `http://10.0.2.2:3000` and other platforms default to `http://localhost:3000`.
+- After adding or changing a native package, restart Expo with `npx expo start -c` and reload the app.
+
+### Demo student IDs
+
+Try `STU1024`, `STU1081`, `STU1036`, or `STU1102`. The app checks the ID against `fixtures/students.json` and shows the matching profile. This is a demo lookup and does not verify a password.
 
 ## Try the workflow
 
-1. Open **Menu & stock** to edit prices, quantities and kitchen assignments.
+1. Open **Menu & stock** to edit prices, quantities, kitchen assignments, and photos.
 2. Open **Billing counter** and create an order using a sample student ID.
 3. Confirm cash received. Stock decreases and one ticket is created per relevant kitchen.
-4. Print the paid receipt from the order view or print a kitchen ticket from **Kitchen tickets**.
+4. Print the paid receipt from the order view, or print a kitchen ticket from **Kitchen tickets**.
 5. Mark each ticket prepared. When all are prepared, the order becomes ready for collection.
+6. In the student app, open the pickup scanner and scan the receipt QR to collect the order.
+7. In **Settings**, choose a theme and seasonal packs; the dashboard and student app update independently of each other's display mode.
 
-Printing uses the browser’s print dialog. Automatic printer routing and QR printing are planned for a later phase.
+Printing uses the browser print dialog. Automatic printer routing is not implemented.
 
 ## Checks
 
@@ -28,34 +92,34 @@ Printing uses the browser’s print dialog. Automatic printer routing and QR pri
 npm test
 ```
 
-The test uses a temporary data directory and verifies payment, stock, kitchen splitting and collection.
+The test uses a temporary data directory and verifies settings, preferences, orders, estimates, spending history, QR receipts, and menu validation.
 
-## Current scope
-
-This is a single-computer prototype using Node.js, browser JavaScript and local JSON persistence. The sample student IDs are demonstration data. The mobile app, student sign-in, online payments, QR scanning and automatic printer integration are future phases.
-
-No Supabase project was connected during this build. The local data store is a temporary Phase 1 choice. The intended shared database can be moved to Supabase PostgreSQL once a project is available.
-
-## Layout
-
-- `server.mjs` — HTTP API, order processing and local persistence
-- `public/` — website screens and styles
-- `tests/` — integration checks
-
-## Phase 2 student app
-
-The Expo app lives in `mobile/` and targets iOS and Android. It includes a menu, search, categories, cart, cash-order checkout and live status polling.
-
-Start the backend with `npm start` from the project root. In a second terminal run
+Type-check the mobile app:
 
 ```powershell
 Set-Location mobile
-npm install
-npm start
+npx tsc --noEmit
 ```
 
-The Android emulator defaults to `http://10.0.2.2:3000`. The iOS simulator defaults to `http://localhost:3000`. For a physical phone, set `EXPO_PUBLIC_API_URL` to the reachable address of the demo backend before starting Expo. The backend defaults to loopback and accepts a `HOST` environment variable for local device testing. Use sample data for this prototype.
+## Current scope
 
-Student ID entry is a demo identifier. College password sign-in, online payments, pickup QR codes and durable mobile order history are still pending. Orders created in the app appear as pending at the billing counter and reach kitchens after cash confirmation.
+This is a single-computer prototype. It intentionally does not include:
 
-The test directory is in `fixtures/students.json`. Try `STU1024`, `STU1081`, `STU1036` or `STU1102`. The mobile entry checks the ID against this directory and displays the matching profile. It is a demo lookup and does not verify a password.
+- Real authentication or passwords (student IDs are demonstration data)
+- Online payments (orders are paid in cash at the counter)
+- A shared/cloud database (data is local JSON; a move to Supabase PostgreSQL is possible later)
+- Automatic printer routing or kitchen printer integration
+- Push notifications
+
+The pickup QR flow (receipt QR plus phone scanner) is implemented.
+
+## Layout
+
+- `server.mjs` — HTTP API, order processing, and local persistence
+- `public/` — dashboard screens and styles
+- `mobile/` — Expo student app
+- `fixtures/students.json` — demo student directory
+- `tests/` — integration checks
+- `data/` — local data store (gitignored)
+- `AGENTS.md` — project rules and conventions for AI agents
+- `.opencode/skills/canteen-dev/SKILL.md` — development runbook
