@@ -19,6 +19,7 @@ const icon = name => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = n => '₹' + Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 });
 const time = d => new Date(d).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+const dateTime = d => new Date(d).toLocaleString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 const today = d => new Date(d).toDateString() === new Date().toDateString();
 const dateLabel = () => new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
 const nav = [['overview','Overview','grid'], ['menu','Menu & stock','menu'], ['billing','Billing counter','receipt'], ['kitchens','Kitchen tickets','kitchen'], ['settings','Settings','settings']];
@@ -293,7 +294,7 @@ async function printTicket(id) {
     if (response.ok) qr = (await response.text()).replace('<svg ', '<svg class="ticket-qr" ');
   } catch {}
   if (!qr) qr = `<img class="ticket-qr" src="/api/ticket-qr/${esc(ticket.id)}" alt="Kitchen ticket QR">`;
-  await printContent(`${qr}<ul>${ticket.items.map(i => `<li>${i.quantity} × ${esc(i.name)}</li>`).join('')}</ul>`);
+  await printContent(`<p>${esc(dateTime(order.createdAt))}</p><h2>Order #${order.number}</h2><ul>${ticket.items.map(i => `<li>${i.quantity} × ${esc(i.name)}</li>`).join('')}</ul>${qr}`);
 }
 document.addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b) return;
