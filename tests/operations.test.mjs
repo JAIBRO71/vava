@@ -90,6 +90,17 @@ test('menu, cash payment and separate kitchen tickets', async () => {
     assert.equal(secondTicketQr.status, 200);
     assert.equal(await secondTicketQr.text(), qrSvg);
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/ticket-qr/missing`)).status, 404);
+    const firstItemQr = await fetch(`http://127.0.0.1:${port}/api/item-qr/${paid.id}/${first.id}`);
+    assert.equal(firstItemQr.status, 200);
+    const firstItemQrSvg = await firstItemQr.text();
+    assert.match(firstItemQrSvg, /<svg[^>]*width="\d+"[^>]*height="\d+"/);
+    assert.notEqual(firstItemQrSvg, qrSvg);
+    const secondItemQr = await fetch(`http://127.0.0.1:${port}/api/item-qr/${paid.id}/${second.id}`);
+    assert.equal(secondItemQr.status, 200);
+    const secondItemQrSvg = await secondItemQr.text();
+    assert.notEqual(secondItemQrSvg, firstItemQrSvg);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/item-qr/${paid.id}/missing`)).status, 404);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/item-qr/missing/${first.id}`)).status, 404);
     assert.deepEqual(paid.tickets.map(t => t.kitchenId), [1, 2]);
     const after = (await call('state')).result;
     assert.equal(after.menu.find(i => i.id === first.id).stock, first.stock - 2);

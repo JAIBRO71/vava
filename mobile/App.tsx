@@ -293,6 +293,84 @@ function PickupScanner({ studentId, onClose, onUpdated, onCollected, reducedMoti
     </View>
   </View></Animated.View>;
 }
+function StaffReadyScanner({ onClose, reducedMotion }: { onClose: () => void; reducedMotion: boolean }) {
+  const { styles, mode } = useBrand();
+  const transition = useRef(new Animated.Value(reducedMotion ? 1 : 0)).current;
+  const cameraCurtain = useRef(new Animated.Value(1)).current;
+  const closing = useRef(false);
+  useEffect(() => {
+    if (reducedMotion) { transition.setValue(1); return; }
+    const animation = Animated.timing(transition, { toValue: 1, duration: 360, easing: Easing.out(Easing.cubic), useNativeDriver: true });
+    animation.start();
+    return () => animation.stop();
+  }, [reducedMotion, transition]);
+  const closeScanner = useCallback(() => {
+    if (closing.current) return;
+    closing.current = true;
+    if (reducedMotion) { onClose(); return; }
+    Animated.timing(transition, { toValue: 0, duration: 220, easing: Easing.in(Easing.cubic), useNativeDriver: true })
+      .start(({ finished }) => { if (finished) onClose(); });
+  }, [onClose, reducedMotion, transition]);
+  function revealCamera() {
+    if (reducedMotion) { cameraCurtain.setValue(0); return; }
+    Animated.timing(cameraCurtain, { toValue: 0, duration: 350, easing: Easing.quad, useNativeDriver: true }).start();
+  }
+  const [permission, requestPermission] = useCameraPermissions();
+  const [marked, setMarked] = useState<{ order: Order; item: OrderItem; already: boolean } | null>(null);
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const locked = useRef(false);
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => { closeScanner(); return true; });
+    return () => subscription.remove();
+  }, [closeScanner]);
+  async function scan(result: BarcodeScanningResult) {
+    if (locked.current) return;
+    locked.current = true; setBusy(true); setMessage('');
+    try {
+      const match = /^canteen-ready:([0-9a-f-]{36}):([^:]+)$/i.exec(result.data.trim());
+      if (!match) throw new Error('This is not a dish QR. Scan the QR printed next to a dish on the kitchen ticket.');
+      const orderId = match[1], itemId = decodeURIComponent(match[2]);
+      const order = await api<Order>('orders/' + orderId);
+      const scanned = order.items.find(i => i.id === itemId);
+      if (!scanned) throw new Error('That dish is not part of this order.');
+      if (scanned.status === 'Collected') throw new Error('That dish has already been picked up.');
+      if (scanned.status === 'Prepared') { setMarked({ order, item: scanned, already: true }); return; }
+      const updated = await api<Order>('orders/' + orderId + '/items/' + encodeURIComponent(itemId) + '/prepare', 'POST');
+      setMarked({ order: updated, item: updated.items.find(i => i.id === itemId) || scanned, already: false });
+    } catch (e) { setMessage(e instanceof Error ? e.message : 'Could not mark the dish ready.'); }
+    finally { setBusy(false); }
+  }
+  function scanAgain() { locked.current = false; setMarked(null); setMessage(''); }
+  return <Animated.View accessibilityViewIsModal style={[styles.scannerLayer, { opacity: transition, transform: [
+    { translateY: transition.interpolate({ inputRange: [0, 1], outputRange: [48, 0] }) },
+    { scale: transition.interpolate({ inputRange: [0, 1], outputRange: [0.98, 1] }) }
+  ] }]}><View style={styles.safe}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
+    <View style={[styles.header, styles.scanHeader]}><Pressable accessibilityRole="button" accessibilityLabel="Back to app" onPress={closeScanner} style={styles.backButton}><Text style={styles.backText}>‹ Back</Text></Pressable>
+      <Text style={styles.scanTitle}>Kitchen ready scan</Text></View>
+    <View style={styles.scanScreen}>
+      {marked ? <View style={styles.orderCard}><Text style={styles.sectionTitle}>Order #{marked.order.number}</Text><Text style={styles.sub}>{marked.order.status}</Text>
+        <View style={styles.ticketBox}>
+          <View style={styles.total}>
+            <Text style={styles.itemName}>{marked.item.quantity} × {marked.item.name}</Text>
+            <Text style={styles.sub}>{marked.already ? 'Already ready' : 'Ready'}</Text>
+          </View>
+          <Text style={styles.sub}>{kitchenLabels[marked.item.kitchenId] || 'Kitchen ' + marked.item.kitchenId}</Text>
+        </View>
+        <Text style={styles.sub}>{marked.already ? 'This dish was already marked ready.' : 'Dish marked ready. The student will be notified.'}</Text>
+        <Action title="Scan next dish" onPress={scanAgain} /></View> :
+        message ? <View style={styles.orderCard}><Text style={styles.error}>{message}</Text><Action title="Scan again" onPress={scanAgain} /></View> :
+        !permission?.granted ? <View style={styles.orderCard}><Text style={styles.sub}>Camera access is needed to scan dish QRs.</Text>
+          <Action title="Allow camera" onPress={() => { requestPermission().catch(() => setMessage('Camera permission is unavailable.')); }} /></View> :
+        <><View style={styles.cameraFrame}><CameraView style={styles.camera} facing="back" zoom={0} ratio="4:3" onCameraReady={revealCamera} barcodeScannerSettings={{ barcodeTypes: ['qr'] }} onBarcodeScanned={busy ? undefined : scan} />
+          <Animated.View pointerEvents="none" style={[styles.cameraCurtain, { opacity: cameraCurtain }]} />
+          <ScanGuides reduced={reducedMotion} />
+        </View>
+          <Text style={styles.sub}>Point the camera at the QR next to a dish on the kitchen ticket. Only that dish is marked ready.</Text></>}
+    </View>
+  </View></Animated.View>;
+}
 function useReducedMotion() {
   const [reduced, setReduced] = useState(true);
   useEffect(() => {
@@ -413,6 +491,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState('');
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [staffScanOpen, setStaffScanOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('menu');
   const [menu, setMenu] = useState<MenuItem[]>([]);
   const [category, setCategory] = useState('All');
@@ -613,8 +692,12 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
     <Text style={styles.label}>Student ID</Text><TextInput value={entry} onChangeText={setEntry} autoCapitalize="characters" placeholder="e.g. STU1024" style={styles.input} maxLength={40} onSubmitEditing={enterDemo} />
     {loginError ? <Text style={styles.error}>{loginError}</Text> : null}
     <Action title={loginBusy ? 'Loading…' : 'Continue'} disabled={!entry.trim() || loginBusy} onPress={enterDemo} />
+    <Pressable accessibilityRole="button" onPress={() => setStaffScanOpen(true)} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}>
+      <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Kitchen staff scan</Text>
+    </Pressable>
+    <Text style={styles.note}>Staff: scan a dish QR on a printed kitchen ticket to mark that dish ready — no student login needed.</Text>
     <Text style={styles.note}>Test directory · Try STU1024, STU1081, STU1036 or STU1102. Demo entry only.</Text>
-  </KeyboardAvoidingView></SafeAreaView>;
+  </KeyboardAvoidingView>{staffScanOpen && <StaffReadyScanner reducedMotion={reducedMotion} onClose={() => setStaffScanOpen(false)} />}</SafeAreaView>;
   return <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
     <View style={styles.header}><View style={styles.brandHeader}>{logo ? <Image source={{ uri: logo }} style={styles.headerLogo} resizeMode="contain" /> : null}<View style={styles.flex}><Text style={styles.eyebrow}>{name.toUpperCase()}</Text><Text style={styles.title}>{tab === 'menu' ? 'Food menu' : tab === 'cart' ? 'Your cart' : tab === 'orders' ? 'Your orders' : 'Settings'}</Text></View></View>
       <View style={styles.headerActions}>
@@ -797,6 +880,9 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
         <Pressable accessibilityRole="button" onPress={() => setScannerOpen(true)} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}>
           <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Scan kitchen ticket QR</Text>
         </Pressable>
+        <Pressable accessibilityRole="button" onPress={() => setStaffScanOpen(true)} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}>
+          <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Staff: scan dish QR to mark ready</Text>
+        </Pressable>
         <Pressable accessibilityRole="button" onPress={async () => {
           const granted = await ensureNotificationPermission();
           setAlertStatus(granted ? 'Order-ready alerts are on.' : 'Notifications are blocked. Allow them in your phone settings.');
@@ -828,6 +914,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
     }} onCollected={order => {
       setOrders(current => [order, ...current.filter(o => o.id !== order.id)]); setScannerOpen(false); setTab('orders');
     }} />}
+    {staffScanOpen && <StaffReadyScanner reducedMotion={reducedMotion} onClose={() => setStaffScanOpen(false)} />}
   </SafeAreaView>;
 }
 const baseStyles = StyleSheet.create({

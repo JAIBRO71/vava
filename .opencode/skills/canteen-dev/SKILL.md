@@ -58,7 +58,9 @@ npx tsc --noEmit                # from mobile/
 - `POST /api/demo-students/lookup` `{ studentId }`
 - `GET /api/orders`, `POST /api/orders`, `GET /api/orders/:id`, order payment/collect/kitchen actions
 - `GET /api/students/:id/orders?from=YYYY-MM-DD&to=YYYY-MM-DD` — spending history + summary
-- `GET /api/receipt-qr/:id` — SVG pickup QR
+- `GET /api/receipt-qr/:id` — SVG pickup QR (`canteen-pickup:<orderId>`)
+- `GET /api/ticket-qr/:ticketId` — SVG pickup QR for a kitchen ticket (same pickup QR)
+- `GET /api/item-qr/:orderId/:itemId` — SVG dish-ready QR (`canteen-ready:<orderId>:<itemId>`)
 
 ## Invariants to preserve
 
@@ -68,6 +70,7 @@ npx tsc --noEmit                # from mobile/
 - Remembered login: AsyncStorage key `campus-canteen.last-student.v1`, restored on launch; only "Switch student ID" removes it.
 - Order ahead, pay on arrival: `POST /api/orders` reserves stock, sets `status: 'Preparing'` and creates kitchen tickets immediately with `payment: 'Pending'`. Kitchens can prepare items before payment; `POST /api/orders/:id/pay` only confirms cash payment and preserves item/ticket statuses. Collection requires `payment === 'Paid'`. Pending filter = unpaid.
 - Item-ready alerts: `expo-notifications` local notification on order item transition to `Prepared` during polling (app must be open, regardless of payment). Item prepare/collect is per item (`POST /api/orders/:orderId/items/:itemId/prepare|collect`); order is `Collected` only when all items are collected. Kitchen tickets group items by kitchen.
+- Kitchen ticket print: date/time, order #, each dish with its own `canteen-ready:<orderId>:<itemId>` QR for staff scanning, then pickup QR (`canteen-pickup:<orderId>`) at the end. Expo app has **Kitchen staff scan** (login screen + Settings, no student login) which scans a dish QR and calls item prepare; student pickup scanner collects only paid items.
 - Dashboard kitchen tickets board + kitchen overview open counts are scoped to today's local calendar day and hide `Collected` tickets; old tickets stay in order history/billing only.
 - Settings spending card label is **"Transaction history"**.
 - No auth/passwords — student ID lookup is demo-only.

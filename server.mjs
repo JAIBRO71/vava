@@ -319,6 +319,14 @@ http.createServer(async (req, res) => {
       if (!ticket) fail('Kitchen ticket not found', 404);
       res.writeHead(200, { 'Content-Type': 'image/svg+xml' }); res.end(receiptQr(order)); return;
     }
+    if (url.pathname.startsWith('/api/item-qr/') && req.method === 'GET') {
+      const parts = url.pathname.split('/');
+      const orderId = decodeURIComponent(parts[3] || ''), itemId = decodeURIComponent(parts[4] || '');
+      const order = db.orders.find(o => o.id === orderId);
+      const item = order?.items?.find(i => i.id === itemId);
+      if (!item) fail('Order item not found', 404);
+      res.writeHead(200, { 'Content-Type': 'image/svg+xml' }); res.end(qrSvg('canteen-ready:' + orderId + ':' + itemId)); return;
+    }
     if (url.pathname.startsWith('/api/')) {
       const result = await api(req, url); res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
     }

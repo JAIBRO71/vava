@@ -93,3 +93,9 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline-color:
 @media(max-width:480px) { .pack-row { grid-template-columns: minmax(85px,1fr) 48px 48px; } }
 .ticket-status-list{list-style:none;padding:0;margin:8px 0;display:grid;gap:6px}.ticket-status-list li{display:flex;justify-content:space-between;align-items:center}
 .ticket-item{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.ticket-print-items{list-style:none;padding:0;margin:10px 0}
+.ticket-print-item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px dashed #000}
+.ticket-print-item small{display:block;font-size:10px;margin-top:3px;font-family:monospace}
+.ticket-item-qr{flex:none}
+.item-qr{display:block;width:19mm;height:19mm;overflow:visible}
+.ticket-qr-caption{font-size:11px;margin:8px 0 0!important}
