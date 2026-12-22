@@ -80,7 +80,7 @@ Try `STU1024`, `STU1081`, `STU1036`, or `STU1102`. The app checks the ID against
 
 1. Open **Menu & stock** to edit prices, quantities, kitchen assignments, and photos.
 2. Place an order from the student app (or **Billing counter**). Stock is reserved and one kitchen ticket per kitchen appears immediately, before payment.
-3. In **Kitchen tickets**, mark each item ready individually (or mark all ready). The student is notified as soon as each item is ready; when all items are prepared, the order becomes ready for collection.
+3. In **Kitchen tickets**, mark each item ready individually (tickets with multiple dishes also offer **Mark all ready**). The student is notified as soon as each item is ready; when all items are prepared, the order becomes ready for collection.
 4. When the student arrives, open the order at **Billing counter** and confirm cash received, then print the paid receipt or a kitchen ticket (kitchen tickets include the pickup QR; paid receipts do not).
 5. In the student app, open the pickup scanner and scan the pickup QR printed on the kitchen ticket to mark each ready item picked up after paying.
 6. In **Settings**, choose a theme and seasonal packs; the dashboard and student app update independently of each other's display mode.
