@@ -27,7 +27,7 @@ npx tsc --noEmit
 - **Dashboard mode and student mode are independent.** Dashboard uses `dashboardMode`; student mode lives per student ID under `/api/students/:id/preferences`.
 - **Student app remembers the chosen display mode on the device** via AsyncStorage key `campus-canteen.device-prefs.v1`; it is loaded before first render and is NOT reset on logout / "Switch student ID". After login, server preferences load and sync back to the device.
 - **Student app remembers the last signed-in student on the device** via AsyncStorage key `campus-canteen.last-student.v1`; restored before first render, and cleared only by "Switch student ID" (which acts as sign-out).
-- **Order-ready alert:** a local notification (expo-notifications) fires when a poll observes an order change to `Ready` while the app is open. Already-ready orders on first load do not notify.
+- **Item-ready alert:** a local notification (expo-notifications) fires when a poll observes a kitchen ticket change to `Prepared` while the app is open. Already-prepared tickets on first load do not notify. A `Preparing` order may have some ready items; `POST /api/tickets/:id/collect` marks an individual prepared ticket collected, and an order becomes `Collected` only once every ticket is collected.
 - **Student Settings spending card is named "Transaction history"** (not "Money spender" or "Transactions").
 - **Student Orders tab shows the whole current day's orders** (loaded from the server, status polled), and clears to a clean page when the calendar day changes. Older orders remain visible in Transaction history.
 - Orders show estimated ready time (`estimatedMinutes`, `estimatedReadyAt`) in both dashboard and phone.

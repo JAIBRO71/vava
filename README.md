@@ -13,7 +13,7 @@ Everything runs on one computer and stores data in local JSON files. There is no
 
 - Menu and stock management, including item photos and kitchen assignment
 - Cash billing counter, paid receipts, and receipts with a pickup QR code
-- Separate kitchen tickets, with orders becoming ready once every ticket is prepared; printing a kitchen ticket outputs date/time, the order number and items, then its QR code at the end
+- Separate kitchen tickets, with orders becoming ready once every ticket is prepared; each prepared ticket can be collected on its own from the student app; printing a kitchen ticket outputs date/time, the order number and items, then its QR code at the end
 - Payment reports
 - Theme selection, including seasonal packs and custom packs, with independent dashboard display mode
 - Display mode options: light and dark
@@ -24,8 +24,8 @@ Everything runs on one computer and stores data in local JSON files. There is no
 - Menu, search, categories, item detail, and cart
 - Cash checkout: orders appear as pending at the billing counter and reach kitchens after payment
 - Live order status polling with an estimated ready time; the Orders tab shows every order placed that calendar day, starts fresh (empty) on the next day, and can be filtered by status (Pending, Preparing, Ready, Collected)
-- Local order-ready notification when a paid order becomes Ready while the app is open
-- Pickup QR scanner using the phone camera to collect an order
+- Local notification as soon as any kitchen ticket of a paid order becomes Prepared while the app is open (already-prepared tickets on first load do not notify)
+- Pickup QR scanner using the phone camera to collect ready items individually; the order becomes Collected once every item is picked up
 - Transaction history with Today, 7 days, 30 days, All time, and custom date ranges
 - Display mode (System / Light / Dark) that is remembered on the device across restarts
 - Reduce-motion preference
@@ -81,8 +81,8 @@ Try `STU1024`, `STU1081`, `STU1036`, or `STU1102`. The app checks the ID against
 2. Open **Billing counter** and create an order using a sample student ID.
 3. Confirm cash received. Stock decreases and one ticket is created per relevant kitchen.
 4. Print the paid receipt from the order view, or print a kitchen ticket from **Kitchen tickets**.
-5. Mark each ticket prepared. When all are prepared, the order becomes ready for collection.
-6. In the student app, open the pickup scanner and scan the receipt QR to collect the order.
+5. Mark each ticket prepared. The student is notified as soon as each ticket is ready and can scan the receipt QR to collect that item; when all are prepared, the order becomes ready for collection.
+6. In the student app, open the pickup scanner and scan the receipt QR to mark each ready item picked up.
 7. In **Settings**, choose a theme and seasonal packs; the dashboard and student app update independently of each other's display mode.
 
 Printing uses the browser print dialog. Automatic printer routing is not implemented.
