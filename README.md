@@ -25,13 +25,14 @@ Everything runs on one computer and stores data in local JSON files. There is no
 
 **Student app**
 
-- Demo student ID sign-in (no password; IDs are checked against `fixtures/students.json`); the last signed-in student stays remembered on the device until Switch student ID is used
+- Student sign-in with Student ID + password (demo IDs from `fixtures/students.json`, locally stored salted scrypt password hashes, ready to swap for a college database later); the signed-in session is saved on the device and restored on launch, so students stay logged in until they use Switch student ID
 - Menu, search, categories, item detail, and cart
 - Order-ahead checkout: placing an order reserves stock and sends tickets to the kitchens immediately; the student pays cash at the billing counter when they arrive
 - Live order status polling with an estimated ready time; the Orders tab shows every order placed that calendar day, starts fresh (empty) on the next day, and can be filtered by status (Pending, Preparing, Ready, Collected)
 - Local notification as soon as any item becomes Prepared while the app is open, even before payment (already-prepared items on first load do not notify)
 - Pickup QR scanner using the phone camera to collect each ready item individually after payment; the order becomes Collected once every item is picked up
 - Transaction history with Today, 7 days, 30 days, All time, and custom date ranges
+- Change password in Settings (at least 6 characters; signs out other devices while keeping this phone signed in)
 - Display mode (System / Light / Dark) that is remembered on the device across restarts
 - Reduce-motion preference
 - Theme colours are controlled only by the dashboard; students cannot change them
@@ -83,9 +84,9 @@ Open the project in Expo Go by scanning the QR code, or by entering `exp://<PC-L
 - Without that variable, the Android emulator defaults to `http://10.0.2.2:3000` and other platforms default to `http://localhost:3000`.
 - After adding or changing a native package, restart Expo with `npx expo start -c` and reload the app.
 
-### Demo student IDs
+### Demo student accounts
 
-Try `STU1024`, `STU1081`, `STU1036`, or `STU1102`. The app checks the ID against `fixtures/students.json` and shows the matching profile. This is a demo lookup and does not verify a password.
+Try `STU1024`, `STU1081`, `STU1036`, or `STU1102` with the default password `student123`. Student accounts are seeded and migrated into `db.studentAccounts` with salted scrypt password hashes; sessions are saved in `db.studentSessions` and remembered on the phone with AsyncStorage key `campus-canteen.last-student.v1`. Passwords can be changed from the student app's Settings. The college database link can later replace the local directory + credential store.
 
 ## Staff app
 
@@ -129,7 +130,7 @@ Printing uses the browser print dialog. Automatic printer routing is not impleme
 npm test
 ```
 
-The test uses a temporary data directory and verifies settings, preferences, orders, historical estimates, spending history, pickup and dish QR codes, staff login/PIN, kitchen-scoped scanning, work counts and menu validation.
+The test uses a temporary data directory and verifies settings, preferences, student login/password change/session persistence, orders, historical estimates, spending history, pickup and dish QR codes, staff login/PIN, kitchen-scoped scanning, work counts and menu validation.
 
 Type-check the apps:
 
@@ -145,7 +146,7 @@ npx tsc --noEmit
 
 This is a single-computer prototype. It intentionally does not include:
 
-- Real authentication or passwords for the dashboard or students (student IDs are demonstration data; staff PINs are local prototype credentials)
+- Cloud/college-database authentication yet — students use local salted password credentials seeded for demo IDs, staff use local PIN accounts, and dashboard endpoints are unauthenticated (the credential boundary is ready to swap for the college database later)
 - Online payments (orders are paid in cash at the counter)
 - A shared/cloud database (data is local JSON; a move to Supabase PostgreSQL is possible later)
 - Automatic printer routing or kitchen printer integration

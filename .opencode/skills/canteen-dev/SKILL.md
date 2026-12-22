@@ -68,7 +68,7 @@ npx tsc --noEmit                # from staff-app/
 
 - `GET /api/settings`, `PUT /api/settings` (`name`, `theme`, `logo`, `dashboardMode`, `packs` — up to 8 custom packs `pack-*`, hex colours)
 - `GET/PUT /api/students/:id/preferences` — `{ mode: 'system'|'light'|'dark', reduceMotion }` only
-- `POST /api/demo-students/lookup` `{ studentId }`
+- `POST /api/students/login` `{ studentId, password }` → `{ token, student }`; `GET /api/students/me` (Bearer token) → `{ student }`; `PUT /api/students/me/password` `{ currentPassword, newPassword }`; `POST /api/students/logout`
 - `GET /api/orders`, `POST /api/orders`, `GET /api/orders/:id`, order payment/collect/kitchen actions
 - `GET /api/students/:id/orders?from=YYYY-MM-DD&to=YYYY-MM-DD` — spending history + summary
 - `GET /api/receipt-qr/:id` — SVG pickup QR (`canteen-pickup:<orderId>`)
@@ -83,7 +83,9 @@ npx tsc --noEmit                # from staff-app/
 - Dashboard themes only come from settings; student app takes colours from settings and only chooses `mode`.
 - Dashboard mode (`dashboardMode`) is independent from student mode (`mode`). Student prefs never change settings.
 - Student device theme memory: AsyncStorage key `campus-canteen.device-prefs.v1`, loaded before first render, persisted on every setPrefs, not cleared by logout / Switch student ID. Server pref loads after login and updates device storage.
-- Remembered login: AsyncStorage key `campus-canteen.last-student.v1`, restored on launch; only "Switch student ID" removes it.
+- Remembered login (student): AsyncStorage key `campus-canteen.last-student.v1` stores `{ token, student }`, restored before first render; validated via `/api/students/me` (only 401 signs out; network failure keeps cached session). Only "Switch student ID" removes it and calls `/api/students/logout`. Legacy profile-only cache prefills Student ID but requires one password login.
+- Remembered login (staff): AsyncStorage key `campus-canteen.staff-session.v1` stores `{ token, staff, stats }`; restored before first render and refreshed via `/api/staff/me`; only Log out or 401/403 clears it.
+- Student passwords: `db.studentAccounts` keyed by Student ID with scrypt `passwordSalt`/`passwordHash`; fixture students seeded/migrated with `student123`. `db.studentSessions` holds bearer tokens server-side (persisted across restarts). Password change requires current password, new 6–100 chars, revokes other sessions of that student. `/api/state` excludes `studentAccounts` and `studentSessions`.
 - Order ahead, pay on arrival: `POST /api/orders` reserves stock, sets `status: 'Preparing'` and creates kitchen tickets immediately with `payment: 'Pending'`. Kitchens can prepare items before payment; `POST /api/orders/:id/pay` only confirms cash payment and preserves item/ticket statuses. Collection requires `payment === 'Paid'`. Pending filter = unpaid.
 - Item-ready alerts: `expo-notifications` local notification on order item transition to `Prepared` during polling (app must be open, regardless of payment). Item prepare/collect is per item (`POST /api/orders/:orderId/items/:itemId/prepare|collect`); order is `Collected` only when all items are collected. Kitchen tickets group items by kitchen.
 - Kitchen ticket print: date/time, order #, each dish with its own `canteen-ready:<orderId>:<itemId>` QR for staff scanning, then pickup QR (`canteen-pickup:<orderId>`) at the end. Staff scan dish QRs in the separate `staff-app/` (Staff ID + PIN, remembered session under AsyncStorage key `campus-canteen.staff-session.v1`), which calls item prepare with its Bearer token; the student app has no staff scan mode, only the pickup scanner (paid items only).
@@ -91,7 +93,7 @@ npx tsc --noEmit                # from staff-app/
 - Estimated ready time: `estimateMinutes` uses historical kitchen ticket durations from orders created within ±60 min of the current local time-of-day over the last 30 days (time from order creation to last item `preparedAt`, 0 < duration ≤ 240 min), averaged and rounded with a 1-minute minimum; falls back to 30-day kitchen average, then `5 + 2 × (queued + quantity)`.
 - Dashboard kitchen tickets board + kitchen overview open counts are scoped to today's local calendar day and hide `Collected` tickets; old tickets stay in order history/billing only.
 - Settings spending card label is **"Transaction history"**.
-- Demo auth: student ID lookup has no password; dashboard endpoints are unauthenticated in this local prototype; staff app uses Staff ID + PIN tokens.
+- Demo auth: students sign in with Student ID + password (default `student123`); staff app uses Staff ID + PIN tokens; dashboard endpoints are unauthenticated in this local prototype.
 
 ## Gotchas
 

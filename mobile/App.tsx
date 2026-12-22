@@ -14,6 +14,16 @@ type Order = { id: string; number: number; studentId: string; total: number; pay
 type SpendingRange = 'today' | '7d' | '30d' | 'all' | 'custom';
 type SpendingData = { studentId: string; from: string | null; to: string | null; orders: Order[]; summary: { totalSpent: number; pendingTotal: number; paidCount: number; pendingCount: number; itemCount: number } };
 type DemoStudent = { id: string; name: string; department: string; year: number };
+type StudentSession = { token: string; student: DemoStudent };
+function asStudent(value: any): DemoStudent | null {
+  if (!value || typeof value.id !== 'string' || !value.id || typeof value.name !== 'string' || !value.name) return null;
+  return {
+    id: value.id,
+    name: value.name,
+    department: typeof value.department === 'string' ? value.department : '',
+    year: Number(value.year) || 1
+  };
+}
 function localDay(date: Date) {
   return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
 }
@@ -134,12 +144,27 @@ function useBrand() {
   const styles = React.useMemo(() => makeBrandStyles(colors, mode === 'dark'), [colors.forest, colors.accent, colors.bg, mode]);
   return { ...brand, systemScheme, mode, prefs, colors, styles };
 }
-async function api<T>(route: string, method = 'GET', data?: unknown): Promise<T> {
-  const response = await fetch(API + '/api/' + route, {
-    method, headers: { 'Content-Type': 'application/json' }, ...(data ? { body: JSON.stringify(data) } : {})
-  });
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error || 'Unable to complete request');
+class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+async function api<T>(route: string, method = 'GET', data?: unknown, token?: string): Promise<T> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = 'Bearer ' + token;
+  let response;
+  try {
+    response = await fetch(API + '/api/' + route, {
+      method, headers, ...(data ? { body: JSON.stringify(data) } : {})
+    });
+  } catch {
+    throw new ApiError('Cannot reach the canteen server. Check the connection and try again.', 0);
+  }
+  let result: any = null;
+  try { result = await response.json(); } catch {}
+  if (!response.ok) throw new ApiError(result?.error || 'Unable to complete request', response.status);
   return result as T;
 }
 function FoodPhoto({ item }: { item: MenuItem }) {
@@ -338,7 +363,8 @@ export default function App() {
   const systemScheme = useColorScheme();
   const [brand, setBrand] = useState<BrandSettings>(defaultBrand);
   const [prefs, setPrefsState] = useState<StudentPrefs>(defaultStudentPrefs);
-  const [initialStudent, setInitialStudent] = useState<DemoStudent | null>(null);
+  const [initialSession, setInitialSession] = useState<StudentSession | null>(null);
+  const [initialEntry, setInitialEntry] = useState('');
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const prefsRef = useRef(prefs);
   const setPrefs = useCallback<React.Dispatch<React.SetStateAction<StudentPrefs>>>(value => {
@@ -363,14 +389,13 @@ export default function App() {
       }
       if (rawStudent) {
         try {
-          const saved = JSON.parse(rawStudent) as Partial<DemoStudent>;
-          if (saved && typeof saved.id === 'string' && saved.id && typeof saved.name === 'string' && saved.name) {
-            setInitialStudent({
-              id: saved.id,
-              name: saved.name,
-              department: typeof saved.department === 'string' ? saved.department : '',
-              year: Number(saved.year) || 1
-            });
+          const saved = JSON.parse(rawStudent);
+          const savedStudent = asStudent(saved?.student);
+          if (saved && typeof saved.token === 'string' && saved.token && savedStudent) {
+            setInitialSession({ token: saved.token, student: savedStudent });
+          } else {
+            const legacyStudent = asStudent(saved);
+            if (legacyStudent) setInitialEntry(legacyStudent.id);
           }
         } catch {}
       }
@@ -390,9 +415,9 @@ export default function App() {
   }, []);
   const contextValue = useMemo(() => ({ brand, prefs }), [brand, prefs]);
   if (!prefsLoaded) return <View style={{ flex: 1, backgroundColor: systemScheme === 'dark' ? '#16181c' : '#f5f6f1' }} />;
-  return <BrandContext.Provider value={contextValue}><CampusApp prefs={prefs} setPrefs={setPrefs} refreshBrand={refreshBrand} initialStudent={initialStudent} /></BrandContext.Provider>;
+  return <BrandContext.Provider value={contextValue}><CampusApp prefs={prefs} setPrefs={setPrefs} refreshBrand={refreshBrand} initialSession={initialSession} initialEntry={initialEntry} /></BrandContext.Provider>;
 }
-function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: StudentPrefs; setPrefs: React.Dispatch<React.SetStateAction<StudentPrefs>>; refreshBrand: () => Promise<void>; initialStudent: DemoStudent | null }) {
+function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry }: { prefs: StudentPrefs; setPrefs: React.Dispatch<React.SetStateAction<StudentPrefs>>; refreshBrand: () => Promise<void>; initialSession: StudentSession | null; initialEntry: string }) {
   const { name, logo, systemScheme, colors, styles, mode } = useBrand();
   const [cartBarHeight, setCartBarHeight] = useState(80);
   const [navHeight, setNavHeight] = useState(72);
@@ -407,11 +432,20 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
   const [spendingError, setSpendingError] = useState('');
   const [showAllSpending, setShowAllSpending] = useState(false);
   const glassNavigation = Platform.OS === 'ios' && isGlassEffectAPIAvailable() && isLiquidGlassAvailable();
-  const [student, setStudent] = useState<DemoStudent | null>(initialStudent);
+  const [session, setSession] = useState<StudentSession | null>(initialSession);
+  const student = session?.student || null;
   const studentId = student?.id || '';
-  const [entry, setEntry] = useState('');
+  const sessionToken = session?.token || '';
+  const [entry, setEntry] = useState(initialEntry);
+  const [password, setPassword] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [passwordError, setPasswordError] = useState('');
+  const [passwordStatus, setPasswordStatus] = useState('');
   const [scannerOpen, setScannerOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('menu');
   const [menu, setMenu] = useState<MenuItem[]>([]);
@@ -436,17 +470,49 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
     catch { setError('Cannot reach the canteen. Check the connection and try again.'); }
     finally { setLoading(false); }
   }, []);
-  async function enterDemo() {
-    if (!entry.trim() || loginBusy) return;
+  const persistSession = useCallback((next: StudentSession | null) => {
+    setSession(next);
+    if (next) AsyncStorage.setItem(LAST_STUDENT_KEY, JSON.stringify(next)).catch(() => {});
+    else AsyncStorage.removeItem(LAST_STUDENT_KEY).catch(() => {});
+  }, []);
+  async function signIn() {
+    if (!entry.trim() || !password || loginBusy) return;
     setLoginBusy(true); setLoginError('');
     try {
-      const found = await api<DemoStudent>('demo-students/lookup', 'POST', { studentId: entry.trim() });
-      setStudent(found);
-      AsyncStorage.setItem(LAST_STUDENT_KEY, JSON.stringify(found)).catch(() => {});
+      const result = await api<StudentSession>('students/login', 'POST', { studentId: entry.trim(), password });
+      persistSession(result);
+      setPassword('');
     }
-    catch (e) { setLoginError(e instanceof Error ? e.message : 'Could not reach the test directory.'); }
+    catch (e) { setLoginError(e instanceof Error ? e.message : 'Could not sign in.'); }
     finally { setLoginBusy(false); }
   }
+  useEffect(() => {
+    if (!sessionToken) return;
+    let active = true;
+    api<{ student: DemoStudent }>('students/me', 'GET', undefined, sessionToken)
+      .then(result => {
+        if (!active) return;
+        const fresh = asStudent(result.student);
+        if (!fresh) return;
+        setSession(current => {
+          if (!current || current.token !== sessionToken) return current;
+          const currentStudent = current.student;
+          if (currentStudent.id === fresh.id && currentStudent.name === fresh.name && currentStudent.department === fresh.department && currentStudent.year === fresh.year) return current;
+          const next = { token: sessionToken, student: fresh };
+          AsyncStorage.setItem(LAST_STUDENT_KEY, JSON.stringify(next)).catch(() => {});
+          return next;
+        });
+      })
+      .catch(e => {
+        if (!active || !(e instanceof ApiError) || e.status !== 401) return;
+        const expiredId = studentId;
+        persistSession(null);
+        setEntry(expiredId);
+        setPassword('');
+        setLoginError('Your session ended. Sign in again.');
+      });
+    return () => { active = false; };
+  }, [sessionToken, persistSession]);
   useEffect(() => { loadMenu(); }, [loadMenu]);
   useEffect(() => {
     if (!studentId) { setPrefsStatus(''); return; }
@@ -509,10 +575,35 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
     }
   }
   function switchStudent() {
-    AsyncStorage.removeItem(LAST_STUDENT_KEY).catch(() => {});
-    setStudent(null); setEntry(''); setLoginError(''); setCart({}); setOrders([]);
+    const token = sessionToken;
+    persistSession(null);
+    setEntry(''); setPassword(''); setLoginError('');
+    setCurrentPassword(''); setNewPassword(''); setConfirmPassword(''); setPasswordError(''); setPasswordStatus('');
+    setCart({}); setOrders([]);
     setOrdersLoading(false); setOrdersError(''); setOrderFilter('all');
     setPrefsStatus(''); setSpending(null); setSpendingError(''); setSpendingRange('today'); setShowAllSpending(false); setTab('menu');
+    if (token) api('students/logout', 'POST', undefined, token).catch(() => {});
+  }
+  async function changePassword() {
+    if (!sessionToken || passwordBusy) return;
+    setPasswordError(''); setPasswordStatus('');
+    if (newPassword.length < 6) { setPasswordError('New password must be at least 6 characters.'); return; }
+    if (newPassword !== confirmPassword) { setPasswordError('New passwords do not match.'); return; }
+    setPasswordBusy(true);
+    try {
+      await api('students/me/password', 'PUT', { currentPassword, newPassword }, sessionToken);
+      setCurrentPassword(''); setNewPassword(''); setConfirmPassword('');
+      setPasswordStatus('Password updated. You stay signed in on this device.');
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        persistSession(null);
+        setCurrentPassword(''); setNewPassword(''); setConfirmPassword('');
+        setEntry(studentId);
+        setLoginError('Your session ended. Sign in again.');
+      } else {
+        setPasswordError(e instanceof Error ? e.message : 'Could not update password.');
+      }
+    } finally { setPasswordBusy(false); }
   }
   async function pullRefresh() {
     if (refreshing) return;
@@ -610,10 +701,11 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
     <View style={[styles.brandMark, { backgroundColor: colors.accent }]}>{logo ? <Image source={{ uri: logo }} style={styles.brandLogo} resizeMode="contain" /> : <Text style={styles.brandEmoji}>🍽️</Text>}</View>
     <Text style={styles.eyebrow}>{name.toUpperCase()}</Text><Text style={styles.loginTitle}>Your next meal, ready ahead.</Text>
     <Text style={styles.sub}>Browse the canteen menu and place a pickup order.</Text>
-    <Text style={styles.label}>Student ID</Text><TextInput value={entry} onChangeText={setEntry} autoCapitalize="characters" placeholder="e.g. STU1024" style={styles.input} maxLength={40} onSubmitEditing={enterDemo} />
+    <Text style={styles.label}>Student ID</Text><TextInput value={entry} onChangeText={setEntry} autoCapitalize="characters" autoCorrect={false} placeholder="e.g. STU1024" style={styles.input} maxLength={40} />
+    <Text style={styles.label}>Password</Text><TextInput value={password} onChangeText={setPassword} secureTextEntry autoCapitalize="none" autoCorrect={false} placeholder="Enter your password" style={styles.input} maxLength={100} onSubmitEditing={signIn} />
     {loginError ? <Text style={styles.error}>{loginError}</Text> : null}
-    <Action title={loginBusy ? 'Loading…' : 'Continue'} disabled={!entry.trim() || loginBusy} onPress={enterDemo} />
-    <Text style={styles.note}>Test directory · Try STU1024, STU1081, STU1036 or STU1102. Demo entry only.</Text>
+    <Action title={loginBusy ? 'Signing in…' : 'Sign in'} disabled={!entry.trim() || !password || loginBusy} onPress={signIn} />
+    <Text style={styles.note}>Demo logins · STU1024, STU1081, STU1036 or STU1102 with password student123. You stay signed in on this device until you switch student ID.</Text>
   </KeyboardAvoidingView></SafeAreaView>;
   return <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
     <View style={styles.header}><View style={styles.brandHeader}>{logo ? <Image source={{ uri: logo }} style={styles.headerLogo} resizeMode="contain" /> : null}<View style={styles.flex}><Text style={styles.eyebrow}>{name.toUpperCase()}</Text><Text style={styles.title}>{tab === 'menu' ? 'Food menu' : tab === 'cart' ? 'Your cart' : tab === 'orders' ? 'Your orders' : 'Settings'}</Text></View></View>
@@ -685,6 +777,20 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
           <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Switch student ID</Text>
         </Pressable>
         <Text style={styles.note}>You stay signed in on this device until you switch student ID.</Text>
+      </View>
+
+      <View style={styles.orderCard}>
+        <Text style={styles.sectionTitle}>Change password</Text>
+        <Text style={styles.note}>Use at least 6 characters. Changing your password signs out other devices but keeps you signed in here.</Text>
+        <Text style={styles.label}>Current password</Text>
+        <TextInput value={currentPassword} onChangeText={setCurrentPassword} secureTextEntry autoCapitalize="none" autoCorrect={false} placeholder="Current password" placeholderTextColor="#89988e" style={styles.input} maxLength={100} />
+        <Text style={styles.label}>New password</Text>
+        <TextInput value={newPassword} onChangeText={setNewPassword} secureTextEntry autoCapitalize="none" autoCorrect={false} placeholder="At least 6 characters" placeholderTextColor="#89988e" style={styles.input} maxLength={100} />
+        <Text style={styles.label}>Confirm new password</Text>
+        <TextInput value={confirmPassword} onChangeText={setConfirmPassword} secureTextEntry autoCapitalize="none" autoCorrect={false} placeholder="Type the new password again" placeholderTextColor="#89988e" style={styles.input} maxLength={100} onSubmitEditing={changePassword} />
+        {!!passwordError && <Text style={styles.error}>{passwordError}</Text>}
+        {!!passwordStatus && <Text style={styles.note}>{passwordStatus}</Text>}
+        <Action title={passwordBusy ? 'Updating…' : 'Update password'} disabled={!currentPassword || !newPassword || !confirmPassword || passwordBusy} onPress={changePassword} />
       </View>
 
       <View style={styles.orderCard}>

@@ -31,6 +31,16 @@ function verifyPin(staff, pin) {
   const expected = Buffer.from(staff.pinHash, 'hex');
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
+const DEMO_STUDENT_PASSWORD = 'student123';
+function hashPassword(password, salt = randomBytes(16).toString('hex')) {
+  return { passwordSalt: salt, passwordHash: scryptSync(String(password), salt, 32).toString('hex') };
+}
+function verifyPassword(account, password) {
+  if (!account?.passwordHash || !account?.passwordSalt) return false;
+  const actual = scryptSync(String(password), account.passwordSalt, 32);
+  const expected = Buffer.from(account.passwordHash, 'hex');
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
 function seedStaff() {
   const now = new Date().toISOString();
   return [
@@ -63,7 +73,7 @@ function seed() {
     const items = lines.map(([index, quantity]) => ({ ...menu[index], quantity, status: itemStatus }));
     return { id: randomUUID(), number, studentId, items, total: items.reduce((a, i) => a + i.price * i.quantity, 0), payment, status, createdAt: new Date(now - minutes * 60000).toISOString(), tickets: makeTickets(items, status) };
   });
-  return { menu, orders, nextNumber: 1049, staff: seedStaff(), staffSessions: {} };
+  return { menu, orders, nextNumber: 1049, staff: seedStaff(), staffSessions: {}, studentAccounts: {}, studentSessions: {} };
 }
 function makeTickets(items, status = 'New') {
   const ticketStatus = status === 'Collected' ? 'Collected' : status === 'Ready' ? 'Prepared' : status === 'Preparing' ? 'Preparing' : 'New';
@@ -176,6 +186,18 @@ function save() {
 }
 if (!Array.isArray(db.staff)) { db.staff = seedStaff(); await save(); }
 if (!db.staffSessions || typeof db.staffSessions !== 'object' || Array.isArray(db.staffSessions)) { db.staffSessions = {}; await save(); }
+{
+  let changed = false;
+  if (!db.studentAccounts || typeof db.studentAccounts !== 'object' || Array.isArray(db.studentAccounts)) { db.studentAccounts = {}; changed = true; }
+  if (!db.studentSessions || typeof db.studentSessions !== 'object' || Array.isArray(db.studentSessions)) { db.studentSessions = {}; changed = true; }
+  for (const student of testStudents) {
+    if (!db.studentAccounts[student.id]) {
+      db.studentAccounts[student.id] = { ...hashPassword(DEMO_STUDENT_PASSWORD), updatedAt: new Date().toISOString() };
+      changed = true;
+    }
+  }
+  if (changed) await save();
+}
 function bearerToken(req) {
   const header = String(req.headers.authorization || '');
   return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
@@ -187,6 +209,14 @@ function currentStaff(req) {
   if (!session) return null;
   const staff = (db.staff || []).find(s => s.id === session.staffId && s.active !== false);
   return staff ? { staff, token } : null;
+}
+function currentStudent(req) {
+  const token = bearerToken(req);
+  if (!token) return null;
+  const session = db.studentSessions?.[token];
+  if (!session) return null;
+  const student = testStudents.find(s => s.id === session.studentId);
+  return student ? { student, token } : null;
 }
 function kitchenNameById(id) { return kitchens.find(k => k.id === id)?.name || 'another kitchen'; }
 function fail(message, status = 400) { throw Object.assign(new Error(message), { status }); }
@@ -224,11 +254,42 @@ async function api(req, url) {
     db.settings = { name, theme: data.theme, logo, mode: dashboardMode, dashboardMode, packs: packs.map(p => ({ id: p.id, name: p.name.trim(), primary: p.primary, accent: p.accent })) };
     await save(); return db.settings;
   }
-  if (req.method === 'POST' && parts[1] === 'demo-students' && parts[2] === 'lookup') {
+  if (parts[1] === 'students' && parts[2] === 'login' && req.method === 'POST') {
     const data = await body(req);
-    const student = testStudents.find(s => s.id === String(data.studentId || '').trim().toUpperCase());
-    if (!student) fail('Student ID was not found in the test directory.', 404);
-    return student;
+    const studentId = String(data.studentId || '').trim().toUpperCase();
+    const password = String(data.password ?? '');
+    const student = testStudents.find(s => s.id === studentId);
+    if (!student || !verifyPassword(db.studentAccounts?.[studentId], password)) fail('Invalid Student ID or password.', 401);
+    const token = randomUUID();
+    db.studentSessions[token] = { studentId: student.id, createdAt: new Date().toISOString() };
+    await save();
+    return { token, student };
+  }
+  if (parts[1] === 'students' && parts[2] === 'me' && !parts[3] && req.method === 'GET') {
+    const auth = currentStudent(req);
+    if (!auth) fail('Student session ended. Sign in again.', 401);
+    return { student: auth.student };
+  }
+  if (parts[1] === 'students' && parts[2] === 'me' && parts[3] === 'password' && req.method === 'PUT') {
+    const auth = currentStudent(req);
+    if (!auth) fail('Student session ended. Sign in again.', 401);
+    const data = await body(req);
+    const currentPassword = String(data.currentPassword ?? '');
+    const newPassword = String(data.newPassword ?? '');
+    if (!verifyPassword(db.studentAccounts?.[auth.student.id], currentPassword)) fail('Current password is incorrect.', 400);
+    if (newPassword.length < 6 || newPassword.length > 100) fail('New password must be 6 to 100 characters.');
+    if (newPassword === currentPassword) fail('Choose a different new password.');
+    db.studentAccounts[auth.student.id] = { ...hashPassword(newPassword), updatedAt: new Date().toISOString() };
+    for (const [token, session] of Object.entries(db.studentSessions || {})) {
+      if (session.studentId === auth.student.id && token !== auth.token) delete db.studentSessions[token];
+    }
+    await save();
+    return { ok: true };
+  }
+  if (parts[1] === 'students' && parts[2] === 'logout' && req.method === 'POST') {
+    const token = bearerToken(req);
+    if (token && db.studentSessions?.[token]) { delete db.studentSessions[token]; await save(); }
+    return { ok: true };
   }
   if (parts[1] === 'staff' && parts[2] === 'login' && req.method === 'POST') {
     const data = await body(req);
@@ -353,7 +414,7 @@ async function api(req, url) {
     return order;
   }
   if (req.method === 'GET' && parts[1] === 'state') {
-    const { staff, staffSessions, ...rest } = db;
+    const { staff, staffSessions, studentAccounts, studentSessions, ...rest } = db;
     return { ...rest, staff: staffView(), settings: settingsView(), menu: db.menu.filter(i => !i.archived), kitchens };
   }
   if (parts[1] === 'menu' && req.method === 'POST' && !parts[2]) {
