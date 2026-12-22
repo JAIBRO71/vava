@@ -66,7 +66,7 @@ npx tsc --noEmit                # from mobile/
 - Dashboard mode (`dashboardMode`) is independent from student mode (`mode`). Student prefs never change settings.
 - Student device theme memory: AsyncStorage key `campus-canteen.device-prefs.v1`, loaded before first render, persisted on every setPrefs, not cleared by logout / Switch student ID. Server pref loads after login and updates device storage.
 - Remembered login: AsyncStorage key `campus-canteen.last-student.v1`, restored on launch; only "Switch student ID" removes it.
-- Item-ready alerts: `expo-notifications` local notification on ticket transition to `Prepared` during polling (app must be open). Ticket collect is per ticket (`POST /api/tickets/:id/collect`); order is `Collected` only when all tickets are collected.
+- Item-ready alerts: `expo-notifications` local notification on order item transition to `Prepared` during polling (app must be open). Item prepare/collect is per item (`POST /api/orders/:orderId/items/:itemId/prepare|collect`); order is `Collected` only when all items are collected. Kitchen tickets group items by kitchen.
 - Settings spending card label is **"Transaction history"**.
 - No auth/passwords — student ID lookup is demo-only.
 

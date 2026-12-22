@@ -7,8 +7,9 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
 
 type MenuItem = { id: string; name: string; price: number; stock: number; category: string; kitchenId: number; image?: string };
-type OrderTicket = { id: string; kitchenId: number; status: string; items: (MenuItem & { quantity: number })[] };
-type Order = { id: string; number: number; studentId: string; total: number; payment: string; transactionId?: string; status: string; createdAt?: string; paidAt?: string; estimatedMinutes?: number; estimatedReadyAt?: string; items: (MenuItem & { quantity: number })[]; tickets?: OrderTicket[] };
+type OrderItem = MenuItem & { quantity: number; status?: string };
+type OrderTicket = { id: string; kitchenId: number; status: string; items: OrderItem[] };
+type Order = { id: string; number: number; studentId: string; total: number; payment: string; transactionId?: string; status: string; createdAt?: string; paidAt?: string; estimatedMinutes?: number; estimatedReadyAt?: string; items: OrderItem[]; tickets?: OrderTicket[] };
 type SpendingRange = 'today' | '7d' | '30d' | 'all' | 'custom';
 type SpendingData = { studentId: string; from: string | null; to: string | null; orders: Order[]; summary: { totalSpent: number; pendingTotal: number; paidCount: number; pendingCount: number; itemCount: number } };
 type DemoStudent = { id: string; name: string; department: string; year: number };
@@ -57,10 +58,10 @@ async function ensureNotificationPermission() {
     return requested.granted || requested.ios?.status === Notifications.IosAuthorizationStatus.PROVISIONAL;
   } catch { return false; }
 }
-async function notifyTicketsReady(order: Order, tickets: OrderTicket[]) {
+async function notifyItemsReady(order: Order, items: OrderItem[]) {
   try {
     if (!(await ensureNotificationPermission())) return;
-    const names = tickets.flatMap(t => t.items || []).map(i => i.quantity + ' × ' + i.name).join(', ');
+    const names = items.map(i => i.quantity + ' × ' + i.name).join(', ');
     const allReady = order.status === 'Ready';
     await Notifications.scheduleNotificationAsync({
       content: {
@@ -87,15 +88,15 @@ const emoji: Record<string, string> = { Breakfast: '🥘', Meals: '🍜', Snacks
 const rupees = (n: number) => '₹' + n.toLocaleString('en-IN', { maximumFractionDigits: 2 });
 function readyEstimate(order: Order) {
   if (order.status === 'Ready' || order.status === 'Collected') return 'Ready';
-  if ((order.tickets || []).some(t => t.status === 'Prepared')) return 'Some items ready';
+  if ((order.items || []).some(i => i.status === 'Prepared')) return 'Some items ready';
   if (order.estimatedReadyAt) {
     const date = new Date(order.estimatedReadyAt);
     return date.getTime() <= Date.now() ? 'Due soon' : 'Around ' + date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
   return order.estimatedMinutes ? '~' + order.estimatedMinutes + ' min after payment' : '';
 }
-function ticketItemNames(order: Order, statuses: string[]) {
-  return (order.tickets || []).filter(t => statuses.includes(t.status)).flatMap(t => t.items || []).map(i => i.quantity + ' × ' + i.name).join(', ');
+function itemNames(order: Order, statuses: string[]) {
+  return (order.items || []).filter(i => i.status && statuses.includes(i.status)).map(i => i.quantity + ' × ' + i.name).join(', ');
 }
 type OrderFilter = 'all' | 'pending' | 'preparing' | 'ready' | 'collected';
 const orderFilters: [OrderFilter, string][] = [['all', 'All'], ['pending', 'Pending'], ['preparing', 'Preparing'], ['ready', 'Ready'], ['collected', 'Collected']];
@@ -244,18 +245,11 @@ function PickupScanner({ studentId, onClose, onUpdated, onCollected, reducedMoti
     finally { setBusy(false); }
   }
   function scanAgain() { locked.current = false; setFound(null); setMessage(''); }
-  async function collect() {
-    if (!found || busy) return;
-    setBusy(true);
-    try { const order = await api<Order>('orders/' + found.id + '/collect', 'POST'); onCollected(order); }
-    catch (e) { setMessage(e instanceof Error ? e.message : 'Could not update the order.'); }
-    finally { setBusy(false); }
-  }
-  async function collectTicket(ticketId: string) {
+  async function collectItem(itemId: string) {
     if (!found || busy) return;
     setBusy(true); setMessage('');
     try {
-      const order = await api<Order>('tickets/' + ticketId + '/collect', 'POST');
+      const order = await api<Order>('orders/' + found.id + '/items/' + itemId + '/collect', 'POST');
       if (order.status === 'Collected') { onCollected(order); return; }
       setFound(order); onUpdated(order);
     } catch (e) { setMessage(e instanceof Error ? e.message : 'Could not update the item.'); }
@@ -269,15 +263,19 @@ function PickupScanner({ studentId, onClose, onUpdated, onCollected, reducedMoti
       <Text style={styles.scanTitle}>Pickup scan</Text></View>
     <View style={styles.scanScreen}>
       {found ? <View style={styles.orderCard}><Text style={styles.sectionTitle}>Order #{found.number}</Text><Text style={styles.sub}>{found.status}</Text>
-        {!!found.tickets?.length && found.tickets.map(ticket => <View key={ticket.id} style={styles.ticketBox}>
-          <View style={styles.total}>
-            <Text style={styles.itemName}>{kitchenLabels[ticket.kitchenId] || 'Kitchen ' + ticket.kitchenId}</Text>
-            <Text style={styles.sub}>{ticket.status === 'Collected' ? 'Picked up' : ticket.status === 'Prepared' ? 'Ready' : 'Preparing'}</Text>
-          </View>
-          {ticket.items.map(i => <Text key={i.id} style={styles.sub}>{i.quantity} × {i.name}</Text>)}
-          {ticket.status === 'Prepared' && <Action title={busy ? 'Updating…' : 'Mark picked up'} disabled={busy} onPress={() => collectTicket(ticket.id)} />}
-        </View>)}
-        {!found.tickets?.length && found.status === 'Ready' && <Action title={busy ? 'Updating…' : 'Mark picked up'} disabled={busy} onPress={collect} />}
+        {found.items.map(item => {
+          const status = item.status || (found.payment === 'Paid' ? 'New' : 'Pending');
+          const label = status === 'Collected' ? 'Picked up' : status === 'Prepared' ? 'Ready' : found.payment === 'Paid' ? 'Preparing' : 'Awaiting payment';
+          return <View key={item.id} style={styles.ticketBox}>
+            <View style={styles.total}>
+              <Text style={styles.itemName}>{item.quantity} × {item.name}</Text>
+              <Text style={styles.sub}>{label}</Text>
+            </View>
+            <Text style={styles.sub}>{kitchenLabels[item.kitchenId] || 'Kitchen ' + item.kitchenId}</Text>
+            {status === 'Prepared' && <Action title={busy ? 'Updating…' : 'Mark picked up'} disabled={busy} onPress={() => collectItem(item.id)} />}
+          </View>;
+        })}
+        {found.payment !== 'Paid' && <Text style={styles.sub}>Pay at the billing counter first, then scan again.</Text>}
         <Action title="Scan again" onPress={scanAgain} /></View> :
         message ? <View style={styles.orderCard}><Text style={styles.error}>{message}</Text><Action title="Scan again" onPress={scanAgain} /></View> :
         !permission?.granted ? <View style={styles.orderCard}><Text style={styles.sub}>Camera access is needed to scan your receipt.</Text>
@@ -424,7 +422,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
   const [orderFilter, setOrderFilter] = useState<OrderFilter>('all');
   const [today, setToday] = useState(() => shiftDays(0));
   const [alertStatus, setAlertStatus] = useState('');
-  const previousTicketStatus = useRef<Record<string, string>>({});
+  const previousItemStatus = useRef<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -538,9 +536,9 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
     return data.orders;
   }, []);
   useEffect(() => {
-    if (!studentId) { previousTicketStatus.current = {}; setOrders([]); setOrdersError(''); setOrdersLoading(false); return; }
+    if (!studentId) { previousItemStatus.current = {}; setOrders([]); setOrdersError(''); setOrdersLoading(false); return; }
     let active = true;
-    previousTicketStatus.current = {};
+    previousItemStatus.current = {};
     setOrders([]);
     setOrdersError('');
     ensureNotificationPermission();
@@ -549,17 +547,17 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
       try {
         const list = await loadTodayOrders(studentId, today);
         if (!active) return;
-        const previous = previousTicketStatus.current;
+        const previous = previousItemStatus.current;
         const next: Record<string, string> = {};
         for (const order of list) {
-          const readyNow = (order.tickets || []).filter(ticket => {
-            const old = previous[ticket.id];
-            return ticket.status === 'Prepared' && old && old !== 'Prepared' && old !== 'Collected';
+          const readyNow = (order.items || []).filter(item => {
+            const old = previous[order.id + ':' + item.id];
+            return item.status === 'Prepared' && old && old !== 'Prepared' && old !== 'Collected';
           });
-          if (readyNow.length) void notifyTicketsReady(order, readyNow);
-          for (const ticket of order.tickets || []) next[ticket.id] = ticket.status;
+          if (readyNow.length) void notifyItemsReady(order, readyNow);
+          for (const item of order.items || []) next[order.id + ':' + item.id] = item.status || 'New';
         }
-        previousTicketStatus.current = next;
+        previousItemStatus.current = next;
         setOrders(list); setOrdersError('');
       } catch (e) {
         if (active) setOrdersError(e instanceof Error ? e.message : 'Could not load today\'s orders.');
@@ -661,11 +659,11 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
       {!!orders.length && !filteredOrders.length && !ordersLoading && <Text style={styles.sub}>No {orderFilters.find(([key]) => key === orderFilter)?.[1].toLowerCase()} orders today.</Text>}
       {filteredOrders.map(o => <View key={o.id} style={styles.orderCard}><View style={styles.total}><Text style={styles.sectionTitle}>#{o.number}</Text><Text style={styles.status}>{o.status}</Text></View>
         {!!o.createdAt && <Text style={styles.note}>Ordered at {clockTime(o.createdAt)}</Text>}
-        {o.items.map(i => <Text key={i.id} style={styles.sub}>{i.quantity} × {i.name}</Text>)}
+        {o.items.map(i => <Text key={i.id} style={styles.sub}>{i.quantity} × {i.name}{i.status === 'Prepared' ? ' · Ready' : i.status === 'Collected' ? ' · Picked up' : ''}</Text>)}
         <Text style={styles.price}>{rupees(o.total)} · {o.payment}</Text>
         {!!readyEstimate(o) && <Text style={styles.sub}>Estimated ready: {readyEstimate(o)}</Text>}
-        {o.status === 'Preparing' && !!ticketItemNames(o, ['Prepared']) && <Text style={styles.note}>Ready now: {ticketItemNames(o, ['Prepared'])} — scan your receipt QR to collect.</Text>}
-        {o.status !== 'Collected' && !!ticketItemNames(o, ['Collected']) && <Text style={styles.note}>Picked up: {ticketItemNames(o, ['Collected'])}</Text>}
+        {o.status === 'Preparing' && !!itemNames(o, ['Prepared']) && <Text style={styles.note}>Ready now: {itemNames(o, ['Prepared'])} — scan your receipt QR to collect.</Text>}
+        {o.status !== 'Collected' && !!itemNames(o, ['Collected']) && <Text style={styles.note}>Picked up: {itemNames(o, ['Collected'])}</Text>}
         {o.transactionId && <Text style={styles.note}>Transaction ID: {o.transactionId}</Text>}
         {o.payment === 'Pending' && <Text style={styles.note}>Show this order number at the billing counter to pay.</Text>}
       </View>)}

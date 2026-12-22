@@ -48,11 +48,20 @@ function makeTickets(items, status = 'New') {
   return [...new Set(items.map(i => i.kitchenId))].map(kitchenId => ({ id: randomUUID(), kitchenId, status: ticketStatus, items: items.filter(i => i.kitchenId === kitchenId) }));
 }
 function syncOrderStatus(order) {
-  if (!order.tickets?.length) return order.status;
-  if (order.tickets.every(t => t.status === 'Collected')) {
+  if (order.payment !== 'Paid' || !order.tickets?.length) return order.status;
+  for (const ticket of order.tickets) {
+    const ids = new Set((ticket.items || []).map(i => i.id));
+    const items = (order.items || []).filter(i => ids.has(i.id));
+    if (items.length && items.every(i => i.status === 'Collected')) ticket.status = 'Collected';
+    else if (items.length && items.every(i => i.status === 'Prepared' || i.status === 'Collected')) ticket.status = 'Prepared';
+    else if (items.some(i => i.status === 'Prepared' || i.status === 'Collected')) ticket.status = 'Preparing';
+    else if (ticket.status !== 'Preparing') ticket.status = 'New';
+  }
+  const items = order.items || [];
+  if (items.length && items.every(i => i.status === 'Collected')) {
     order.status = 'Collected';
     order.collectedAt = order.collectedAt || new Date().toISOString();
-  } else if (order.tickets.every(t => t.status === 'Prepared' || t.status === 'Collected')) {
+  } else if (items.length && items.every(i => i.status === 'Prepared' || i.status === 'Collected')) {
     order.status = 'Ready';
   } else {
     order.status = 'Preparing';
@@ -71,6 +80,17 @@ function estimateMinutes(items) {
 await mkdir(dataDir, { recursive: true });
 let db;
 try { db = JSON.parse(await readFile(dbFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; db = seed(); await writeFile(dbFile, JSON.stringify(db, null, 2)); }
+for (const order of db.orders || []) {
+  if (order.payment !== 'Paid') continue;
+  for (const item of order.items || []) {
+    if (item.status) continue;
+    const ticket = (order.tickets || []).find(t => (t.items || []).some(ti => ti.id === item.id)) || (order.tickets || []).find(t => t.kitchenId === item.kitchenId);
+    const legacy = ticket?.status;
+    item.status = order.status === 'Collected' || legacy === 'Collected' ? 'Collected'
+      : order.status === 'Ready' || legacy === 'Prepared' ? 'Prepared' : 'New';
+  }
+  syncOrderStatus(order);
+}
 let saving = Promise.resolve();
 function save() {
   const snapshot = JSON.stringify(db, null, 2);
@@ -205,32 +225,52 @@ async function api(req, url) {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     if (order.payment === 'Paid') return order;
     for (const line of order.items) { const item = db.menu.find(i => i.id === line.id && !i.archived); if (!item || item.stock < line.quantity) fail(`${line.name} is no longer available in the requested quantity.`); }
-    for (const line of order.items) db.menu.find(i => i.id === line.id).stock -= line.quantity;
+    for (const line of order.items) { db.menu.find(i => i.id === line.id).stock -= line.quantity; line.status = 'New'; }
     order.estimatedMinutes = estimateMinutes(order.items);
     order.payment = 'Paid'; order.status = 'Preparing'; order.paidAt = new Date().toISOString(); order.estimatedReadyAt = new Date(Date.now() + order.estimatedMinutes * 60000).toISOString(); order.transactionId = 'TXN-' + randomUUID(); order.paymentMethod = 'Cash'; order.tickets = makeTickets(order.items);
     await save(); return order;
   }
+  if (parts[1] === 'orders' && parts[3] === 'items' && parts[5] === 'prepare' && req.method === 'POST') {
+    const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
+    if (order.payment !== 'Paid') fail('Order must be paid first.');
+    const item = (order.items || []).find(i => i.id === parts[4]); if (!item) fail('Order item not found', 404);
+    if (item.status === 'Collected') fail('This item has already been collected.');
+    item.status = 'Prepared'; item.preparedAt = item.preparedAt || new Date().toISOString();
+    syncOrderStatus(order); await save(); return order;
+  }
+  if (parts[1] === 'orders' && parts[3] === 'items' && parts[5] === 'collect' && req.method === 'POST') {
+    const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
+    const item = (order.items || []).find(i => i.id === parts[4]); if (!item) fail('Order item not found', 404);
+    if (item.status === 'Collected') return order;
+    if (item.status !== 'Prepared') fail('This item is not ready for pickup yet.');
+    item.status = 'Collected'; item.collectedAt = new Date().toISOString();
+    syncOrderStatus(order); await save(); return order;
+  }
   if (parts[1] === 'tickets' && parts[3] === 'prepare' && req.method === 'POST') {
     const order = db.orders.find(o => o.tickets.some(t => t.id === parts[2])); if (!order) fail('Ticket not found', 404);
     const ticket = order.tickets.find(t => t.id === parts[2]);
-    if (ticket.status === 'Collected') fail('This item has already been collected.');
-    ticket.status = 'Prepared'; ticket.preparedAt = ticket.preparedAt || new Date().toISOString();
+    if (ticket.status === 'Collected') fail('This ticket has already been collected.');
+    const ids = new Set(ticket.items.map(i => i.id));
+    const stamp = new Date().toISOString();
+    for (const item of order.items) if (ids.has(item.id) && item.status !== 'Collected') { item.status = 'Prepared'; item.preparedAt = item.preparedAt || stamp; }
     syncOrderStatus(order); await save(); return order;
   }
   if (parts[1] === 'tickets' && parts[3] === 'collect' && req.method === 'POST') {
     const order = db.orders.find(o => o.tickets.some(t => t.id === parts[2])); if (!order) fail('Ticket not found', 404);
     const ticket = order.tickets.find(t => t.id === parts[2]);
     if (ticket.status === 'Collected') return order;
-    if (ticket.status !== 'Prepared') fail('This item is not ready for pickup yet.');
-    ticket.status = 'Collected'; ticket.collectedAt = new Date().toISOString();
+    if (ticket.status !== 'Prepared') fail('This ticket is not ready for pickup yet.');
+    const ids = new Set(ticket.items.map(i => i.id));
+    const stamp = new Date().toISOString();
+    for (const item of order.items) if (ids.has(item.id) && item.status === 'Prepared') { item.status = 'Collected'; item.collectedAt = stamp; }
     syncOrderStatus(order); await save(); return order;
   }
   if (parts[1] === 'orders' && parts[3] === 'collect' && req.method === 'POST') {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     if (!order.tickets?.length) fail('Only paid orders can be collected.');
-    if (order.tickets.some(t => t.status !== 'Prepared' && t.status !== 'Collected')) fail('All kitchen tickets must be prepared first.');
+    if ((order.items || []).some(i => i.status !== 'Prepared' && i.status !== 'Collected')) fail('All kitchen tickets must be prepared first.');
     const stamp = new Date().toISOString();
-    for (const ticket of order.tickets) if (ticket.status === 'Prepared') { ticket.status = 'Collected'; ticket.collectedAt = stamp; }
+    for (const item of order.items) if (item.status === 'Prepared') { item.status = 'Collected'; item.collectedAt = stamp; }
     syncOrderStatus(order); await save(); return order;
   }
   fail('Not found', 404);
