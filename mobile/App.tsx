@@ -64,10 +64,12 @@ async function notifyItemsReady(order: Order, items: OrderItem[]) {
     if (!(await ensureNotificationPermission())) return;
     const names = items.map(i => i.quantity + ' × ' + i.name).join(', ');
     const allReady = order.status === 'Ready';
+    const unpaid = order.payment !== 'Paid';
+    const nextStep = unpaid ? 'Pay at the billing counter, then collect your food.' : 'Show the pickup QR on your kitchen ticket to collect.';
     await Notifications.scheduleNotificationAsync({
       content: {
-        title: allReady ? 'Order #' + order.number + ' is ready for pickup' : 'Order #' + order.number + ': items ready',
-        body: (names ? names + ' — ' : '') + (allReady ? 'Show your receipt QR at the counter to collect your food.' : 'Scan your receipt QR to collect these items.'),
+        title: allReady ? 'Order #' + order.number + ' is ready' : 'Order #' + order.number + ': items ready',
+        body: (names ? names + ' — ' : '') + (allReady && unpaid ? 'Your order is ready. Pay at the billing counter to collect it.' : nextStep),
         data: { orderId: order.id },
         sound: 'default'
       },
@@ -95,7 +97,7 @@ function readyEstimate(order: Order) {
     const date = new Date(order.estimatedReadyAt);
     return date.getTime() <= Date.now() ? 'Due soon' : 'Around ' + date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
-  return order.estimatedMinutes ? '~' + order.estimatedMinutes + ' min after payment' : '';
+  return order.estimatedMinutes ? '~' + order.estimatedMinutes + ' min after ordering' : '';
 }
 function itemNames(order: Order, statuses: string[]) {
   return (order.items || []).filter(i => i.status && statuses.includes(i.status)).map(i => i.quantity + ' × ' + i.name).join(', ');
@@ -104,7 +106,7 @@ type OrderFilter = 'all' | 'pending' | 'preparing' | 'ready' | 'collected';
 const orderFilters: [OrderFilter, string][] = [['all', 'All'], ['pending', 'Pending'], ['preparing', 'Preparing'], ['ready', 'Ready'], ['collected', 'Collected']];
 function matchesOrderFilter(order: Order, filter: OrderFilter) {
   if (filter === 'all') return true;
-  if (filter === 'pending') return order.status === 'Awaiting payment';
+  if (filter === 'pending') return order.payment !== 'Paid';
   return order.status.toLowerCase() === filter;
 }
 type ThemePack = { id: string; name: string; primary: string; accent: string };
@@ -241,7 +243,7 @@ function PickupScanner({ studentId, onClose, onUpdated, onCollected, reducedMoti
       const match = /^canteen-pickup:([0-9a-f-]{36})$/i.exec(result.data.trim());
       if (!match) throw new Error('This is not a canteen pickup QR.');
       const order = await api<Order>('orders/' + match[1]);
-      if (order.studentId !== studentId) throw new Error('This receipt belongs to another student.');
+      if (order.studentId !== studentId) throw new Error('This order belongs to another student.');
       setFound(order); setMessage('');
     } catch (e) { setMessage(e instanceof Error ? e.message : 'Could not read the order.'); }
     finally { setBusy(false); }
@@ -266,27 +268,27 @@ function PickupScanner({ studentId, onClose, onUpdated, onCollected, reducedMoti
     <View style={styles.scanScreen}>
       {found ? <View style={styles.orderCard}><Text style={styles.sectionTitle}>Order #{found.number}</Text><Text style={styles.sub}>{found.status}</Text>
         {found.items.map(item => {
-          const status = item.status || (found.payment === 'Paid' ? 'New' : 'Pending');
-          const label = status === 'Collected' ? 'Picked up' : status === 'Prepared' ? 'Ready' : found.payment === 'Paid' ? 'Preparing' : 'Awaiting payment';
+          const status = item.status || 'New';
+          const label = status === 'Collected' ? 'Picked up' : status === 'Prepared' ? 'Ready' : 'Preparing';
           return <View key={item.id} style={styles.ticketBox}>
             <View style={styles.total}>
               <Text style={styles.itemName}>{item.quantity} × {item.name}</Text>
               <Text style={styles.sub}>{label}</Text>
             </View>
             <Text style={styles.sub}>{kitchenLabels[item.kitchenId] || 'Kitchen ' + item.kitchenId}</Text>
-            {status === 'Prepared' && <Action title={busy ? 'Updating…' : 'Mark picked up'} disabled={busy} onPress={() => collectItem(item.id)} />}
+            {status === 'Prepared' && found.payment === 'Paid' && <Action title={busy ? 'Updating…' : 'Mark picked up'} disabled={busy} onPress={() => collectItem(item.id)} />}
           </View>;
         })}
-        {found.payment !== 'Paid' && <Text style={styles.sub}>Pay at the billing counter first, then scan again.</Text>}
+        {found.payment !== 'Paid' && <Text style={styles.sub}>Pay at the billing counter first, then collect your items here.</Text>}
         <Action title="Scan again" onPress={scanAgain} /></View> :
         message ? <View style={styles.orderCard}><Text style={styles.error}>{message}</Text><Action title="Scan again" onPress={scanAgain} /></View> :
-        !permission?.granted ? <View style={styles.orderCard}><Text style={styles.sub}>Camera access is needed to scan your receipt.</Text>
+        !permission?.granted ? <View style={styles.orderCard}><Text style={styles.sub}>Camera access is needed to scan your pickup QR.</Text>
           <Action title="Allow camera" onPress={() => { requestPermission().catch(() => setMessage('Camera permission is unavailable.')); }} /></View> :
         <><View style={styles.cameraFrame}><CameraView style={styles.camera} facing="back" zoom={0} ratio="4:3" onCameraReady={revealCamera} barcodeScannerSettings={{ barcodeTypes: ['qr'] }} onBarcodeScanned={busy ? undefined : scan} />
           <Animated.View pointerEvents="none" style={[styles.cameraCurtain, { opacity: cameraCurtain }]} />
           <ScanGuides reduced={reducedMotion} />
         </View>
-          <Text style={styles.sub}>Point the camera at the QR on your paid receipt.</Text></>}
+          <Text style={styles.sub}>Point the camera at the pickup QR on your kitchen ticket.</Text></>}
       {found && !!message && <Text style={styles.error}>{message}</Text>}
     </View>
   </View></Animated.View>;
@@ -633,7 +635,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
       {!lines.length ? <Text style={styles.sub}>Your cart is empty. Add food from the menu.</Text> : <>
         {lines.map(item => <View key={item.id} style={styles.cartRow}><View style={styles.flex}><Text style={styles.itemName}>{item.name}</Text><Text style={styles.sub}>{rupees(item.price)} each</Text></View><Stepper item={item} /></View>)}
         <View style={styles.total}><Text style={styles.sectionTitle}>Total</Text><Text style={styles.sectionTitle}>{rupees(total)}</Text></View>
-        <Text style={styles.sub}>Cash at billing counter · Your order goes to the kitchens after payment is confirmed.</Text>
+        <Text style={styles.sub}>Cash at billing counter · Your order goes straight to the kitchen. Pay when you arrive to collect it.</Text>
         <Action title={busy ? 'Placing order…' : 'Place order · ' + rupees(total)} disabled={busy} onPress={placeOrder} />
       </>}
     </ScrollView>}
@@ -664,10 +666,10 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
         {o.items.map(i => <Text key={i.id} style={styles.sub}>{i.quantity} × {i.name}{i.status === 'Prepared' ? ' · Ready' : i.status === 'Collected' ? ' · Picked up' : ''}</Text>)}
         <Text style={styles.price}>{rupees(o.total)} · {o.payment}</Text>
         {!!readyEstimate(o) && <Text style={styles.sub}>Estimated ready: {readyEstimate(o)}</Text>}
-        {o.status === 'Preparing' && !!itemNames(o, ['Prepared']) && <Text style={styles.note}>Ready now: {itemNames(o, ['Prepared'])} — scan your receipt QR to collect.</Text>}
+        {o.status === 'Preparing' && !!itemNames(o, ['Prepared']) && <Text style={styles.note}>Ready now: {itemNames(o, ['Prepared'])} — {o.payment === 'Paid' ? 'scan the pickup QR on your kitchen ticket to collect.' : 'pay at the billing counter when you arrive.'}</Text>}
         {o.status !== 'Collected' && !!itemNames(o, ['Collected']) && <Text style={styles.note}>Picked up: {itemNames(o, ['Collected'])}</Text>}
         {o.transactionId && <Text style={styles.note}>Transaction ID: {o.transactionId}</Text>}
-        {o.payment === 'Pending' && <Text style={styles.note}>Show this order number at the billing counter to pay.</Text>}
+        {o.payment !== 'Paid' && <Text style={styles.note}>{o.status === 'Ready' ? 'Your food is ready — pay at the billing counter to collect it.' : 'Kitchen is preparing your order. Pay at the billing counter when you arrive.'}</Text>}
       </View>)}
     </ScrollView>}
     {tab === 'settings' && <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: 20 + navHeight + 16 }]}>
@@ -793,7 +795,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
       <View style={styles.orderCard}>
         <Text style={styles.sectionTitle}>Pickup & connection</Text>
         <Pressable accessibilityRole="button" onPress={() => setScannerOpen(true)} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}>
-          <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Scan pickup receipt QR</Text>
+          <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Scan kitchen ticket QR</Text>
         </Pressable>
         <Pressable accessibilityRole="button" onPress={async () => {
           const granted = await ensureNotificationPermission();
@@ -802,7 +804,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialStudent }: { prefs: S
           <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Enable order-ready alerts</Text>
         </Pressable>
         {!!alertStatus && <Text style={styles.note}>{alertStatus}</Text>}
-        <Text style={styles.note}>You get an alert as soon as any paid item becomes ready while the app is open. Scan your receipt QR to collect ready items one by one.</Text>
+        <Text style={styles.note}>Orders start preparing right away. You get an alert as soon as any item becomes ready while the app is open — pay at the billing counter, then scan the pickup QR on your kitchen ticket to collect ready items one by one.</Text>
         <View style={styles.settingMeta}>
           <Text style={styles.note}>Canteen: {name}</Text>
           <Text style={styles.note}>Server: {API}</Text>

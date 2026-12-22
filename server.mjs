@@ -33,13 +33,14 @@ function seed() {
   const samples = [
     [1048, 'STU1024', [[0, 2], [6, 1]], 'Paid', 'Preparing', 2],
     [1047, 'STU1081', [[2, 1], [4, 1]], 'Paid', 'Ready', 7],
-    [1046, 'STU1036', [[1, 2]], 'Pending', 'Awaiting payment', 10],
+    [1046, 'STU1036', [[1, 2]], 'Pending', 'Preparing', 10],
     [1045, 'STU1102', [[3, 1], [7, 2]], 'Paid', 'Preparing', 14],
     [1044, 'STU1055', [[5, 3]], 'Paid', 'Collected', 20]
   ];
   const orders = samples.map(([number, studentId, lines, payment, status, minutes]) => {
-    const items = lines.map(([index, quantity]) => ({ ...menu[index], quantity }));
-    return { id: randomUUID(), number, studentId, items, total: items.reduce((a, i) => a + i.price * i.quantity, 0), payment, status, createdAt: new Date(now - minutes * 60000).toISOString(), tickets: payment === 'Paid' ? makeTickets(items, status) : [] };
+    const itemStatus = status === 'Collected' ? 'Collected' : status === 'Ready' ? 'Prepared' : 'New';
+    const items = lines.map(([index, quantity]) => ({ ...menu[index], quantity, status: itemStatus }));
+    return { id: randomUUID(), number, studentId, items, total: items.reduce((a, i) => a + i.price * i.quantity, 0), payment, status, createdAt: new Date(now - minutes * 60000).toISOString(), tickets: makeTickets(items, status) };
   });
   return { menu, orders, nextNumber: 1049 };
 }
@@ -48,7 +49,7 @@ function makeTickets(items, status = 'New') {
   return [...new Set(items.map(i => i.kitchenId))].map(kitchenId => ({ id: randomUUID(), kitchenId, status: ticketStatus, items: items.filter(i => i.kitchenId === kitchenId) }));
 }
 function syncOrderStatus(order) {
-  if (order.payment !== 'Paid' || !order.tickets?.length) return order.status;
+  if (!order.tickets?.length) return order.status;
   for (const ticket of order.tickets) {
     const ids = new Set((ticket.items || []).map(i => i.id));
     const items = (order.items || []).filter(i => ids.has(i.id));
@@ -81,7 +82,6 @@ await mkdir(dataDir, { recursive: true });
 let db;
 try { db = JSON.parse(await readFile(dbFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; db = seed(); await writeFile(dbFile, JSON.stringify(db, null, 2)); }
 for (const order of db.orders || []) {
-  if (order.payment !== 'Paid') continue;
   for (const item of order.items || []) {
     if (item.status) continue;
     const ticket = (order.tickets || []).find(t => (t.items || []).some(ti => ti.id === item.id)) || (order.tickets || []).find(t => t.kitchenId === item.kitchenId);
@@ -89,7 +89,11 @@ for (const order of db.orders || []) {
     item.status = order.status === 'Collected' || legacy === 'Collected' ? 'Collected'
       : order.status === 'Ready' || legacy === 'Prepared' ? 'Prepared' : 'New';
   }
-  syncOrderStatus(order);
+  if ((order.items || []).length && !order.tickets?.length) {
+    order.tickets = makeTickets(order.items, order.status === 'Collected' ? 'Collected' : order.status === 'Ready' ? 'Prepared' : 'Preparing');
+  }
+  if (order.payment !== 'Paid' && order.status === 'Awaiting payment') order.status = 'Preparing';
+  if (order.tickets?.length) syncOrderStatus(order);
 }
 let saving = Promise.resolve();
 function save() {
@@ -217,22 +221,30 @@ async function api(req, url) {
     if (!studentId || !Array.isArray(data.items) || !data.items.length) fail('Student ID and items are required.');
     const quantities = new Map();
     for (const line of data.items) { const q = Number(line.quantity); if (!Number.isInteger(q) || q < 1) fail('Invalid quantity'); quantities.set(line.id, (quantities.get(line.id) || 0) + q); }
-    const items = [...quantities].map(([id, quantity]) => { const item = db.menu.find(i => i.id === id && !i.archived); if (!item || item.stock < quantity) fail('An item is unavailable or has insufficient stock.'); return { ...item, quantity }; });
-    const order = { id: randomUUID(), number: db.nextNumber++, studentId: studentId.slice(0, 40), items, total: items.reduce((a, i) => a + i.price * i.quantity, 0), payment: 'Pending', status: 'Awaiting payment', createdAt: new Date().toISOString(), estimatedMinutes: estimateMinutes(items), tickets: [] };
+    const items = [...quantities].map(([id, quantity]) => { const item = db.menu.find(i => i.id === id && !i.archived); if (!item || item.stock < quantity) fail('An item is unavailable or has insufficient stock.'); return { ...item, quantity, status: 'New' }; });
+    for (const line of items) db.menu.find(i => i.id === line.id).stock -= line.quantity;
+    const now = new Date(), estimatedMinutes = estimateMinutes(items);
+    const order = { id: randomUUID(), number: db.nextNumber++, studentId: studentId.slice(0, 40), items, total: items.reduce((a, i) => a + i.price * i.quantity, 0), payment: 'Pending', status: 'Preparing', createdAt: now.toISOString(), estimatedMinutes, estimatedReadyAt: new Date(now.getTime() + estimatedMinutes * 60000).toISOString(), stockReserved: true, tickets: makeTickets(items) };
     db.orders.unshift(order); await save(); return order;
   }
   if (parts[1] === 'orders' && parts[3] === 'pay' && req.method === 'POST') {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     if (order.payment === 'Paid') return order;
-    for (const line of order.items) { const item = db.menu.find(i => i.id === line.id && !i.archived); if (!item || item.stock < line.quantity) fail(`${line.name} is no longer available in the requested quantity.`); }
-    for (const line of order.items) { db.menu.find(i => i.id === line.id).stock -= line.quantity; line.status = 'New'; }
-    order.estimatedMinutes = estimateMinutes(order.items);
-    order.payment = 'Paid'; order.status = 'Preparing'; order.paidAt = new Date().toISOString(); order.estimatedReadyAt = new Date(Date.now() + order.estimatedMinutes * 60000).toISOString(); order.transactionId = 'TXN-' + randomUUID(); order.paymentMethod = 'Cash'; order.tickets = makeTickets(order.items);
+    if (!order.stockReserved) {
+      for (const line of order.items) { const item = db.menu.find(i => i.id === line.id && !i.archived); if (!item || item.stock < line.quantity) fail(`${line.name} is no longer available in the requested quantity.`); }
+      for (const line of order.items) db.menu.find(i => i.id === line.id).stock -= line.quantity;
+      order.stockReserved = true;
+    }
+    for (const line of order.items) if (!line.status) line.status = 'New';
+    if (!order.tickets?.length) order.tickets = makeTickets(order.items, 'Preparing');
+    if (!order.estimatedMinutes) order.estimatedMinutes = estimateMinutes(order.items);
+    if (!order.estimatedReadyAt) order.estimatedReadyAt = new Date(Date.now() + order.estimatedMinutes * 60000).toISOString();
+    order.payment = 'Paid'; order.paidAt = new Date().toISOString(); order.transactionId = 'TXN-' + randomUUID(); order.paymentMethod = 'Cash';
+    syncOrderStatus(order);
     await save(); return order;
   }
   if (parts[1] === 'orders' && parts[3] === 'items' && parts[5] === 'prepare' && req.method === 'POST') {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
-    if (order.payment !== 'Paid') fail('Order must be paid first.');
     const item = (order.items || []).find(i => i.id === parts[4]); if (!item) fail('Order item not found', 404);
     if (item.status === 'Collected') fail('This item has already been collected.');
     item.status = 'Prepared'; item.preparedAt = item.preparedAt || new Date().toISOString();
@@ -241,6 +253,7 @@ async function api(req, url) {
   if (parts[1] === 'orders' && parts[3] === 'items' && parts[5] === 'collect' && req.method === 'POST') {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     const item = (order.items || []).find(i => i.id === parts[4]); if (!item) fail('Order item not found', 404);
+    if (order.payment !== 'Paid') fail('Confirm cash payment at the billing counter before handing over items.');
     if (item.status === 'Collected') return order;
     if (item.status !== 'Prepared') fail('This item is not ready for pickup yet.');
     item.status = 'Collected'; item.collectedAt = new Date().toISOString();
@@ -258,6 +271,7 @@ async function api(req, url) {
   if (parts[1] === 'tickets' && parts[3] === 'collect' && req.method === 'POST') {
     const order = db.orders.find(o => o.tickets.some(t => t.id === parts[2])); if (!order) fail('Ticket not found', 404);
     const ticket = order.tickets.find(t => t.id === parts[2]);
+    if (order.payment !== 'Paid') fail('Confirm cash payment at the billing counter before handing over items.');
     if (ticket.status === 'Collected') return order;
     if (ticket.status !== 'Prepared') fail('This ticket is not ready for pickup yet.');
     const ids = new Set(ticket.items.map(i => i.id));
@@ -267,8 +281,9 @@ async function api(req, url) {
   }
   if (parts[1] === 'orders' && parts[3] === 'collect' && req.method === 'POST') {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
-    if (!order.tickets?.length) fail('Only paid orders can be collected.');
-    if ((order.items || []).some(i => i.status !== 'Prepared' && i.status !== 'Collected')) fail('All kitchen tickets must be prepared first.');
+    if (order.payment !== 'Paid') fail('Confirm cash payment at the billing counter before handing over items.');
+    if (!order.tickets?.length) fail('Only kitchen orders can be collected.');
+    if ((order.items || []).some(i => i.status !== 'Prepared' && i.status !== 'Collected')) fail('All items must be prepared first.');
     const stamp = new Date().toISOString();
     for (const item of order.items) if (item.status === 'Prepared') { item.status = 'Collected'; item.collectedAt = stamp; }
     syncOrderStatus(order); await save(); return order;
