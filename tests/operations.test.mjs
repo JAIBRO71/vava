@@ -1,15 +1,54 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+
+const offlineImageApi = 'http://127.0.0.1:1';
+async function startServer(directory, env = {}) {
+  const server = spawn(process.execPath, ['server.mjs'], {
+    cwd: process.cwd(),
+    env: { ...process.env, PORT: '0', CANTEEN_DATA_DIR: directory, ...env },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let stderr = '';
+  server.stderr.on('data', chunk => { stderr += String(chunk); });
+  try {
+    const port = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Server startup timed out ' + stderr)), 10000);
+      server.stdout.on('data', chunk => {
+        const match = String(chunk).match(/localhost:(\d+)/);
+        if (match) { clearTimeout(timer); resolve(Number(match[1])); }
+      });
+      server.on('error', reject);
+      server.on('exit', code => { if (code) reject(new Error('Server exited: ' + code + ' ' + stderr)); });
+    });
+    const call = async (route, method = 'GET', data, token) => {
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = 'Bearer ' + token;
+      const response = await fetch(`http://127.0.0.1:${port}/api/${route}`, {
+        method, headers, ...(data ? { body: JSON.stringify(data) } : {})
+      });
+      const result = await response.json();
+      return { status: response.status, result };
+    };
+    return {
+      server, port, call,
+      stop: async () => { server.kill(); await new Promise(resolve => server.once('exit', resolve)); }
+    };
+  } catch (error) {
+    server.kill();
+    throw error;
+  }
+}
 
 test('menu, cash payment and separate kitchen tickets', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'canteen-test-'));
   const server = spawn(process.execPath, ['server.mjs'], {
     cwd: process.cwd(),
-    env: { ...process.env, PORT: '0', CANTEEN_DATA_DIR: directory },
+    env: { ...process.env, PORT: '0', CANTEEN_DATA_DIR: directory, CANTEEN_IMAGE_API: offlineImageApi },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   try {
@@ -34,6 +73,7 @@ test('menu, cash payment and separate kitchen tickets', async () => {
     const initial = (await call('state')).result;
     assert.equal('studentAccounts' in initial, false);
     assert.equal('studentSessions' in initial, false);
+    assert.ok(initial.menu.every(i => typeof i.description === 'string' && i.description.length > 0));
     const settings = await call('settings', 'PUT', { name: 'Test Canteen', theme: 'pack-winter', mode: 'dark', logo: '', packs: [{ id: 'pack-winter', name: 'Winter festival', primary: '#344b75', accent: '#c9e7ff' }] });
     assert.equal(settings.status, 200);
     assert.equal((await call('settings')).result.mode, 'dark');
@@ -198,7 +238,13 @@ test('menu, cash payment and separate kitchen tickets', async () => {
     const cookLogin = await call('staff/login', 'POST', { staffId: 'tst01', pin: '4321' });
     assert.equal(cookLogin.status, 200);
     const cookToken = cookLogin.result.token;
-    const workOrder = (await call('orders', 'POST', { studentId: 'TEST', items: [{ id: first.id, quantity: 2 }, { id: second.id, quantity: 1 }] })).result;
+    const pickupAt = new Date(Date.now() + 45 * 60000).toISOString();
+    const workOrder = (await call('orders', 'POST', { studentId: 'TEST', items: [{ id: first.id, quantity: 2 }, { id: second.id, quantity: 1 }], note: 'Less spicy, no onion', pickupAt })).result;
+    assert.equal(workOrder.note, 'Less spicy, no onion');
+    assert.equal(workOrder.pickupAt, pickupAt);
+    assert.equal((await call('orders', 'POST', { studentId: 'TEST', items: [{ id: first.id, quantity: 1 }], note: 'x'.repeat(201) })).status, 400);
+    assert.equal((await call('orders', 'POST', { studentId: 'TEST', items: [{ id: first.id, quantity: 1 }], pickupAt: new Date(Date.now() - 3600000).toISOString() })).status, 400);
+    assert.equal((await call('orders', 'POST', { studentId: 'TEST', items: [{ id: first.id, quantity: 1 }], pickupAt: new Date(Date.now() + 25 * 3600000).toISOString() })).status, 400);
     const wrongKitchen = await call(`orders/${workOrder.id}/items/${second.id}/prepare`, 'POST', undefined, kitchen1Token);
     assert.equal(wrongKitchen.status, 403);
     assert.match(wrongKitchen.result.error, /Chinese/);
@@ -217,6 +263,19 @@ test('menu, cash payment and separate kitchen tickets', async () => {
     const repeatPrepare = await call(`orders/${workOrder.id}/items/${first.id}/prepare`, 'POST', undefined, kitchen1Token);
     assert.equal(repeatPrepare.status, 200);
     assert.equal((await call('staff/me', 'GET', undefined, kitchen1Token)).result.stats.today.dishes, 1);
+    assert.equal((await call('staff/tickets')).status, 401);
+    const kitchen1Tickets = await call('staff/tickets', 'GET', undefined, kitchen1Token);
+    assert.equal(kitchen1Tickets.status, 200);
+    assert.equal(kitchen1Tickets.result.kitchenId, 1);
+    const workTicket = kitchen1Tickets.result.tickets.find(t => t.orderId === workOrder.id);
+    assert.ok(workTicket);
+    assert.equal(workTicket.orderNumber, workOrder.number);
+    assert.equal(workTicket.studentId, 'TEST');
+    assert.equal(workTicket.note, 'Less spicy, no onion');
+    assert.equal(workTicket.pickupAt, pickupAt);
+    assert.equal(workTicket.status, 'Prepared');
+    assert.deepEqual(workTicket.items.map(i => [i.id, i.quantity, i.status]), [[first.id, 2, 'Prepared']]);
+    assert.ok(kitchen1Tickets.result.tickets.every(t => !t.items.some(i => i.id === second.id)));
     const historyEstimate = (await call('orders', 'POST', { studentId: 'TEST', items: [{ id: first.id, quantity: 1 }] })).result;
     assert.equal(historyEstimate.estimatedMinutes, 1);
     assert.ok(Math.abs(Date.parse(historyEstimate.estimatedReadyAt) - Date.now() - 60000) < 5000);
@@ -245,10 +304,18 @@ test('menu, cash payment and separate kitchen tickets', async () => {
     const updated = await call(`menu/${first.id}`, 'PUT', { ...first, price: 55 });
     assert.equal(updated.result.price, 55);
     const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
-    const pictured = await call('menu', 'POST', { name: 'Photo test', category: 'Snacks', price: 20, stock: 2, kitchenId: 3, image });
+    const pictured = await call('menu', 'POST', { name: 'Photo test', category: 'Snacks', description: 'Crisp snack portion', price: 20, stock: 2, kitchenId: 3, image });
     assert.equal(pictured.result.image, image);
+    assert.equal(pictured.result.description, 'Crisp snack portion');
     assert.equal((await call('state')).result.menu.find(i => i.id === pictured.result.id).image, image);
+    assert.equal((await call('state')).result.menu.find(i => i.id === pictured.result.id).description, 'Crisp snack portion');
+    assert.equal((await call('menu', 'POST', { name: 'Long description', category: 'Snacks', description: 'x'.repeat(301), price: 10, stock: 1, kitchenId: 3 })).status, 400);
     assert.equal((await call('menu', 'POST', { ...first, image: 'not-an-image' })).status, 400);
+    assert.equal((await call('menu/generate-image', 'POST', { description: 'No name' })).status, 400);
+    assert.equal((await call('menu/generate-image', 'POST', { name: 'Dosa', description: 'x'.repeat(301) })).status, 400);
+    const offlineImage = await call('menu/generate-image', 'POST', { name: 'Masala Dosa', description: 'Crisp golden dosa' });
+    assert.equal(offlineImage.status, 502);
+    assert.match(offlineImage.result.error, /internet|upload/i);
     for (const stock of ['-1', '01', '1.5', '']) {
       assert.equal((await call('menu', 'POST', { ...first, stock })).status, 400);
     }
@@ -262,6 +329,103 @@ test('menu, cash payment and separate kitchen tickets', async () => {
   } finally {
     server.kill();
     await new Promise(resolve => server.once('exit', resolve));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('AI menu image generation builds a prompt from name and description', async () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+  let requestedUrl = '';
+  let mode = 'image';
+  const mock = http.createServer((req, res) => {
+    requestedUrl = req.url || '';
+    if (mode === 'text') { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('not an image'); return; }
+    res.writeHead(200, { 'Content-Type': 'image/png' });
+    res.end(png);
+  });
+  await new Promise(resolve => mock.listen(0, '127.0.0.1', resolve));
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'canteen-test-'));
+  const started = await startServer(directory, { CANTEEN_IMAGE_API: `http://127.0.0.1:${mock.address().port}/prompt` });
+  try {
+    const generated = await started.call('menu/generate-image', 'POST', { name: 'Masala Dosa', description: 'Crisp golden dosa with potato filling', category: 'Breakfast' });
+    assert.equal(generated.status, 200);
+    assert.equal(generated.result.image, 'data:image/png;base64,' + png.toString('base64'));
+    assert.match(generated.result.prompt, /Masala Dosa/);
+    assert.match(generated.result.prompt, /Crisp golden dosa with potato filling/);
+    assert.match(generated.result.prompt, /Breakfast dish/);
+    assert.ok(requestedUrl.startsWith('/prompt/'));
+    const decodedUrl = decodeURIComponent(requestedUrl);
+    assert.match(decodedUrl, /Masala Dosa/);
+    assert.match(decodedUrl, /width=800/);
+    assert.match(decodedUrl, /height=600/);
+    mode = 'text';
+    const unusable = await started.call('menu/generate-image', 'POST', { name: 'Masala Dosa' });
+    assert.equal(unusable.status, 502);
+    assert.match(unusable.result.error, /usable image|upload/i);
+  } finally {
+    await started.stop();
+    await new Promise(resolve => mock.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('end-of-day auto-close closes leftover tickets and keeps history', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'canteen-test-'));
+  const first = await startServer(directory, { CANTEEN_IMAGE_API: offlineImageApi });
+  let openOrder, paidOrder, menuItem;
+  try {
+    const state = (await first.call('state')).result;
+    menuItem = state.menu.find(i => i.kitchenId === 1);
+    openOrder = (await first.call('orders', 'POST', { studentId: 'EOD', items: [{ id: menuItem.id, quantity: 1 }], note: 'Left open' })).result;
+    paidOrder = (await first.call('orders', 'POST', { studentId: 'EOD', items: [{ id: menuItem.id, quantity: 2 }] })).result;
+    assert.equal((await first.call(`orders/${paidOrder.id}/pay`, 'POST')).status, 200);
+  } finally {
+    await first.stop();
+  }
+  const file = path.join(directory, 'canteen.json');
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  yesterday.setHours(12, 0, 0, 0);
+  const oldStamp = yesterday.toISOString();
+  for (const order of saved.orders) {
+    if (order.id === openOrder.id || order.id === paidOrder.id) {
+      order.createdAt = oldStamp;
+      if (order.estimatedReadyAt) order.estimatedReadyAt = new Date(yesterday.getTime() + 30 * 60000).toISOString();
+    }
+  }
+  await writeFile(file, JSON.stringify(saved, null, 2));
+  const second = await startServer(directory, { CANTEEN_IMAGE_API: offlineImageApi });
+  try {
+    const state = (await second.call('state')).result;
+    for (const id of [openOrder.id, paidOrder.id]) {
+      const order = state.orders.find(o => o.id === id);
+      assert.equal(order.status, 'Closed');
+      assert.ok(order.closedAt);
+      assert.ok(order.tickets.length > 0);
+      assert.ok(order.tickets.every(t => t.status === 'Closed'));
+    }
+    const closedPaid = state.orders.find(o => o.id === paidOrder.id);
+    assert.equal(closedPaid.payment, 'Paid');
+    assert.match(closedPaid.transactionId, /^TXN-/);
+    assert.equal((await second.call(`orders/${openOrder.id}/pay`, 'POST')).status, 400);
+    assert.equal((await second.call(`orders/${openOrder.id}/items/${menuItem.id}/prepare`, 'POST')).status, 400);
+    assert.equal((await second.call(`orders/${openOrder.id}/items/${menuItem.id}/collect`, 'POST')).status, 400);
+    assert.equal((await second.call(`orders/${openOrder.id}/collect`, 'POST')).status, 400);
+    assert.equal((await second.call(`tickets/${openOrder.tickets[0].id}/prepare`, 'POST')).status, 400);
+    assert.equal((await second.call(`tickets/${openOrder.tickets[0].id}/collect`, 'POST')).status, 400);
+    const spending = (await second.call('students/EOD/orders')).result;
+    assert.equal(spending.orders.length, 2);
+    assert.equal(spending.summary.paidCount, 1);
+    assert.equal(spending.summary.totalSpent, paidOrder.total);
+    assert.ok(spending.orders.some(o => o.id === openOrder.id && o.status === 'Closed'));
+    const login = await second.call('staff/login', 'POST', { staffId: 'STF101', pin: '1111' });
+    const tickets = await second.call('staff/tickets', 'GET', undefined, login.result.token);
+    assert.equal(tickets.status, 200);
+    assert.ok(tickets.result.tickets.every(t => t.orderId !== openOrder.id && t.orderId !== paidOrder.id));
+    assert.ok((await second.call('state')).result.orders.some(o => o.id === openOrder.id));
+  } finally {
+    await second.stop();
     await rm(directory, { recursive: true, force: true });
   }
 });

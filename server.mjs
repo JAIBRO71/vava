@@ -53,13 +53,27 @@ function seedStaff() {
 function staffPublic(staff) {
   return { id: staff.id, name: staff.name, staffId: staff.staffId, kitchenId: staff.kitchenId, active: staff.active !== false, createdAt: staff.createdAt };
 }
+const menuDescriptions = {
+  'Masala Dosa': 'Crisp golden dosa with spiced potato filling, served with coconut chutney and sambar.',
+  'Idli Plate': 'Soft steamed rice cakes served hot with sambar and chutney.',
+  'Hakka Noodles': 'Wok-tossed noodles with crunchy vegetables and house sauces.',
+  'Fried Rice': 'Fragrant fried rice with vegetables and spring onion.',
+  'Veg Sandwich': 'Toasted sandwich packed with fresh vegetables and mint chutney.',
+  'Samosa': 'Two crisp pastry triangles filled with spiced potato and peas.',
+  'Filter Coffee': 'South Indian filter coffee brewed strong and served frothy.',
+  'Masala Chai': 'Hot tea simmered with ginger, cardamom and spices.'
+};
 function seed() {
   const menu = [
-    ['Masala Dosa', 45, 45, 1, 'Breakfast'], ['Idli Plate', 30, 60, 1, 'Breakfast'],
-    ['Hakka Noodles', 65, 32, 2, 'Meals'], ['Fried Rice', 70, 28, 2, 'Meals'],
-    ['Veg Sandwich', 40, 35, 3, 'Snacks'], ['Samosa', 15, 80, 3, 'Snacks'],
-    ['Filter Coffee', 20, 70, 4, 'Drinks'], ['Masala Chai', 15, 90, 4, 'Drinks']
-  ].map(([name, price, stock, kitchenId, category], i) => ({ id: `item-${i + 1}`, name, price, stock, kitchenId, category }));
+    ['Masala Dosa', 45, 45, 1, 'Breakfast'],
+    ['Idli Plate', 30, 60, 1, 'Breakfast'],
+    ['Hakka Noodles', 65, 32, 2, 'Meals'],
+    ['Fried Rice', 70, 28, 2, 'Meals'],
+    ['Veg Sandwich', 40, 35, 3, 'Snacks'],
+    ['Samosa', 15, 80, 3, 'Snacks'],
+    ['Filter Coffee', 20, 70, 4, 'Drinks'],
+    ['Masala Chai', 15, 90, 4, 'Drinks']
+  ].map(([name, price, stock, kitchenId, category], i) => ({ id: `item-${i + 1}`, name, price, stock, kitchenId, category, description: menuDescriptions[name] || '' }));
   const now = Date.now();
   const samples = [
     [1048, 'STU1024', [[0, 2], [6, 1]], 'Paid', 'Preparing', 2],
@@ -80,8 +94,10 @@ function makeTickets(items, status = 'New') {
   return [...new Set(items.map(i => i.kitchenId))].map(kitchenId => ({ id: randomUUID(), kitchenId, status: ticketStatus, items: items.filter(i => i.kitchenId === kitchenId) }));
 }
 function syncOrderStatus(order) {
+  if (order.status === 'Closed') return 'Closed';
   if (!order.tickets?.length) return order.status;
   for (const ticket of order.tickets) {
+    if (ticket.status === 'Closed') continue;
     const ids = new Set((ticket.items || []).map(i => i.id));
     const items = (order.items || []).filter(i => ids.has(i.id));
     if (items.length && items.every(i => i.status === 'Collected')) ticket.status = 'Collected';
@@ -155,7 +171,7 @@ function estimateMinutes(items) {
   return Math.max(1, ...kitchenIds.map(id => {
     const historical = historicalPrepMinutes(id, now);
     if (historical) return historical;
-    const queued = db.orders.flatMap(o => o.tickets || []).filter(t => t.kitchenId === id && t.status !== 'Prepared' && t.status !== 'Collected')
+    const queued = db.orders.flatMap(o => o.tickets || []).filter(t => t.kitchenId === id && t.status !== 'Prepared' && t.status !== 'Collected' && t.status !== 'Closed')
       .reduce((sum, t) => sum + t.items.reduce((n, i) => n + i.quantity, 0), 0);
     const quantity = items.filter(i => i.kitchenId === id).reduce((n, i) => n + i.quantity, 0);
     return 5 + 2 * (queued + quantity);
@@ -198,6 +214,16 @@ if (!db.staffSessions || typeof db.staffSessions !== 'object' || Array.isArray(d
   }
   if (changed) await save();
 }
+{
+  let changed = false;
+  for (const item of db.menu || []) {
+    if (typeof item.description === 'string') continue;
+    item.description = menuDescriptions[item.name] || '';
+    changed = true;
+  }
+  if (changed) await save();
+}
+await closeEndOfDayOrders();
 function bearerToken(req) {
   const header = String(req.headers.authorization || '');
   return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
@@ -225,6 +251,25 @@ function localDay(value) {
   if (Number.isNaN(d.getTime())) return '';
   return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-');
 }
+async function closeEndOfDayOrders() {
+  const todayKey = localDay(new Date());
+  const stamp = new Date().toISOString();
+  let changed = false;
+  for (const order of db.orders || []) {
+    const createdDay = localDay(order.createdAt);
+    if (!createdDay || createdDay >= todayKey) continue;
+    const orderOpen = order.status !== 'Collected' && order.status !== 'Closed';
+    const ticketsOpen = (order.tickets || []).some(t => t.status !== 'Collected' && t.status !== 'Closed');
+    if (!orderOpen && !ticketsOpen) continue;
+    if (orderOpen) { order.status = 'Closed'; order.closedAt = order.closedAt || stamp; order.closeReason = 'End of day'; changed = true; }
+    for (const ticket of order.tickets || []) {
+      if (ticket.status === 'Collected' || ticket.status === 'Closed') continue;
+      ticket.status = 'Closed'; changed = true;
+    }
+  }
+  if (changed) await save();
+  return changed;
+}
 async function body(req) {
   let input = '';
   for await (const chunk of req) { input += chunk; if (input.length > 700000) fail('Request too large', 413); }
@@ -233,13 +278,43 @@ async function body(req) {
 function menuFields(data) {
   const name = String(data.name || '').trim();
   const category = String(data.category || '').trim();
+  const description = String(data.description || '').trim();
   const price = Number(data.price), stock = Number(data.stock), kitchenId = Number(data.kitchenId);
   if (!name || !category || !Number.isFinite(price) || price <= 0 || !/^(0|[1-9]\d*)$/.test(String(data.stock ?? '')) || !Number.isSafeInteger(stock) || stock < 0 || !kitchens.some(k => k.id === kitchenId)) fail('Enter a name, category, positive price, valid stock and kitchen.');
+  if (description.length > 300) fail('Description must be 300 characters or less.');
   const image = String(data.image || '');
   if (image && (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(image) || image.length > 650000)) fail('Choose a smaller JPG, PNG or WebP image.');
-  return { name: name.slice(0, 80), category: category.slice(0, 40), price: Math.round(price * 100) / 100, stock, kitchenId, image };
+  return { name: name.slice(0, 80), category: category.slice(0, 40), description, price: Math.round(price * 100) / 100, stock, kitchenId, image };
+}
+const imageApiBase = (process.env.CANTEEN_IMAGE_API || 'https://image.pollinations.ai/prompt').replace(/\/+$/, '');
+async function generateMenuImage({ name, description, category }) {
+  const parts = [`Professional appetizing food photograph of ${name}`];
+  if (description) parts.push(description);
+  if (category) parts.push(`${category} dish`);
+  parts.push('freshly served on a plate, natural lighting, shallow depth of field, realistic, no text, no watermark, no people');
+  const prompt = parts.join('. ').replace(/\s+/g, ' ').trim().slice(0, 500);
+  const url = `${imageApiBase}/${encodeURIComponent(prompt)}?width=800&height=600&nologo=true&seed=${Math.floor(Math.random() * 1000000)}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+  let response, buffer;
+  try {
+    response = await fetch(url, { signal: controller.signal, headers: { Accept: 'image/jpeg,image/png,image/webp,image/*' } });
+    if (!response.ok) fail('The AI image generator is unavailable right now. Try again or upload a photo.', 502);
+    const type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(type)) fail('The AI image generator did not return a usable image. Try again or upload a photo.', 502);
+    buffer = Buffer.from(await response.arrayBuffer());
+    if (!buffer.length) fail('The AI image generator returned an empty image. Try again or upload a photo.', 502);
+    if (buffer.length > 5 * 1024 * 1024) fail('The generated image was too large. Try again or upload a photo.', 502);
+    return { image: `data:${type};base64,${buffer.toString('base64')}`, prompt };
+  } catch (e) {
+    if (e.status) throw e;
+    fail('Could not generate an image. Check the internet connection and try again, or upload a photo.', 502);
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 async function api(req, url) {
+  await closeEndOfDayOrders();
   const parts = url.pathname.split('/').filter(Boolean);
   if (parts[1] === 'settings' && req.method === 'GET') return settingsView();
   if (parts[1] === 'settings' && req.method === 'PUT') {
@@ -312,6 +387,29 @@ async function api(req, url) {
     const token = bearerToken(req);
     if (token && db.staffSessions?.[token]) { delete db.staffSessions[token]; await save(); }
     return { ok: true };
+  }
+  if (parts[1] === 'staff' && parts[2] === 'tickets' && req.method === 'GET') {
+    const auth = currentStaff(req);
+    if (!auth) fail('Staff session ended. Sign in again.', 401);
+    const todayKey = localDay(new Date());
+    const tickets = [];
+    for (const order of db.orders || []) {
+      if (localDay(order.createdAt) !== todayKey) continue;
+      for (const ticket of order.tickets || []) {
+        if (ticket.kitchenId !== auth.staff.kitchenId) continue;
+        if (ticket.status === 'Collected' || ticket.status === 'Closed') continue;
+        const ids = new Set((ticket.items || []).map(i => i.id));
+        const items = (order.items || []).filter(i => ids.has(i.id)).map(i => ({ id: i.id, name: i.name, quantity: i.quantity, status: i.status || 'New', preparedAt: i.preparedAt || null }));
+        if (!items.length) continue;
+        tickets.push({
+          id: ticket.id, orderId: order.id, orderNumber: order.number, studentId: order.studentId,
+          status: ticket.status, payment: order.payment, createdAt: order.createdAt,
+          estimatedReadyAt: order.estimatedReadyAt || null, pickupAt: order.pickupAt || null, note: order.note || '', items
+        });
+      }
+    }
+    tickets.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+    return { kitchenId: auth.staff.kitchenId, tickets };
   }
   if (req.method === 'GET' && parts[1] === 'staff' && !parts[2]) return staffView();
   if (req.method === 'POST' && parts[1] === 'staff' && !parts[2]) {
@@ -408,6 +506,16 @@ async function api(req, url) {
       }
     };
   }
+  if (parts[1] === 'menu' && parts[2] === 'generate-image' && req.method === 'POST') {
+    const data = await body(req);
+    const name = String(data.name || '').trim();
+    const description = String(data.description || '').trim();
+    const category = String(data.category || '').trim();
+    if (!name) fail('Enter an item name first.');
+    if (name.length > 80) fail('Item name must be 80 characters or less.');
+    if (description.length > 300) fail('Description must be 300 characters or less.');
+    return generateMenuImage({ name, description, category: category.slice(0, 40) });
+  }
   if (req.method === 'GET' && parts[1] === 'menu' && !parts[2]) return { menu: db.menu.filter(i => !i.archived) };
   if (req.method === 'GET' && parts[1] === 'orders' && parts[2] && !parts[3]) {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
@@ -431,17 +539,29 @@ async function api(req, url) {
   if (parts[1] === 'orders' && req.method === 'POST' && !parts[2]) {
     const data = await body(req), studentId = String(data.studentId || '').trim();
     if (!studentId || !Array.isArray(data.items) || !data.items.length) fail('Student ID and items are required.');
+    const note = String(data.note || '').trim();
+    if (note.length > 200) fail('Order notes must be 200 characters or fewer.');
+    let pickupAt = null;
+    if (data.pickupAt !== undefined && data.pickupAt !== null && data.pickupAt !== '') {
+      const parsed = new Date(data.pickupAt);
+      if (Number.isNaN(parsed.getTime())) fail('Choose a valid pickup time.');
+      const nowMs = Date.now();
+      if (parsed.getTime() < nowMs - 60000) fail('Choose a pickup time in the future.');
+      if (parsed.getTime() > nowMs + 24 * 60 * 60 * 1000) fail('Pickup time must be within the next 24 hours.');
+      pickupAt = parsed.toISOString();
+    }
     const quantities = new Map();
     for (const line of data.items) { const q = Number(line.quantity); if (!Number.isInteger(q) || q < 1) fail('Invalid quantity'); quantities.set(line.id, (quantities.get(line.id) || 0) + q); }
     const items = [...quantities].map(([id, quantity]) => { const item = db.menu.find(i => i.id === id && !i.archived); if (!item || item.stock < quantity) fail('An item is unavailable or has insufficient stock.'); return { ...item, quantity, status: 'New' }; });
     for (const line of items) db.menu.find(i => i.id === line.id).stock -= line.quantity;
     const now = new Date(), estimatedMinutes = estimateMinutes(items);
-    const order = { id: randomUUID(), number: db.nextNumber++, studentId: studentId.slice(0, 40), items, total: items.reduce((a, i) => a + i.price * i.quantity, 0), payment: 'Pending', status: 'Preparing', createdAt: now.toISOString(), estimatedMinutes, estimatedReadyAt: new Date(now.getTime() + estimatedMinutes * 60000).toISOString(), stockReserved: true, tickets: makeTickets(items) };
+    const order = { id: randomUUID(), number: db.nextNumber++, studentId: studentId.slice(0, 40), items, total: items.reduce((a, i) => a + i.price * i.quantity, 0), payment: 'Pending', status: 'Preparing', createdAt: now.toISOString(), estimatedMinutes, estimatedReadyAt: new Date(now.getTime() + estimatedMinutes * 60000).toISOString(), stockReserved: true, tickets: makeTickets(items), ...(note ? { note } : {}), ...(pickupAt ? { pickupAt } : {}) };
     db.orders.unshift(order); await save(); return order;
   }
   if (parts[1] === 'orders' && parts[3] === 'pay' && req.method === 'POST') {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     if (order.payment === 'Paid') return order;
+    if (order.status === 'Closed') fail('This order closed at the end of the day.');
     if (!order.stockReserved) {
       for (const line of order.items) { const item = db.menu.find(i => i.id === line.id && !i.archived); if (!item || item.stock < line.quantity) fail(`${line.name} is no longer available in the requested quantity.`); }
       for (const line of order.items) db.menu.find(i => i.id === line.id).stock -= line.quantity;
@@ -458,6 +578,7 @@ async function api(req, url) {
   if (parts[1] === 'orders' && parts[3] === 'items' && parts[5] === 'prepare' && req.method === 'POST') {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     const item = (order.items || []).find(i => i.id === parts[4]); if (!item) fail('Order item not found', 404);
+    if (order.status === 'Closed') fail('This order closed at the end of the day.');
     if (item.status === 'Collected') fail('This item has already been collected.');
     const token = bearerToken(req);
     const auth = token ? currentStaff(req) : null;
@@ -472,6 +593,7 @@ async function api(req, url) {
   if (parts[1] === 'orders' && parts[3] === 'items' && parts[5] === 'collect' && req.method === 'POST') {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     const item = (order.items || []).find(i => i.id === parts[4]); if (!item) fail('Order item not found', 404);
+    if (order.status === 'Closed') fail('This order closed at the end of the day.');
     if (order.payment !== 'Paid') fail('Confirm cash payment at the billing counter before handing over items.');
     if (item.status === 'Collected') return order;
     if (item.status !== 'Prepared') fail('This item is not ready for pickup yet.');
@@ -481,6 +603,7 @@ async function api(req, url) {
   if (parts[1] === 'tickets' && parts[3] === 'prepare' && req.method === 'POST') {
     const order = db.orders.find(o => o.tickets.some(t => t.id === parts[2])); if (!order) fail('Ticket not found', 404);
     const ticket = order.tickets.find(t => t.id === parts[2]);
+    if (order.status === 'Closed' || ticket.status === 'Closed') fail('This order closed at the end of the day.');
     if (ticket.status === 'Collected') fail('This ticket has already been collected.');
     const ids = new Set(ticket.items.map(i => i.id));
     const stamp = new Date().toISOString();
@@ -490,6 +613,7 @@ async function api(req, url) {
   if (parts[1] === 'tickets' && parts[3] === 'collect' && req.method === 'POST') {
     const order = db.orders.find(o => o.tickets.some(t => t.id === parts[2])); if (!order) fail('Ticket not found', 404);
     const ticket = order.tickets.find(t => t.id === parts[2]);
+    if (order.status === 'Closed' || ticket.status === 'Closed') fail('This order closed at the end of the day.');
     if (order.payment !== 'Paid') fail('Confirm cash payment at the billing counter before handing over items.');
     if (ticket.status === 'Collected') return order;
     if (ticket.status !== 'Prepared') fail('This ticket is not ready for pickup yet.');
@@ -500,6 +624,7 @@ async function api(req, url) {
   }
   if (parts[1] === 'orders' && parts[3] === 'collect' && req.method === 'POST') {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
+    if (order.status === 'Closed') fail('This order closed at the end of the day.');
     if (order.payment !== 'Paid') fail('Confirm cash payment at the billing counter before handing over items.');
     if (!order.tickets?.length) fail('Only kitchen orders can be collected.');
     if ((order.items || []).some(i => i.status !== 'Prepared' && i.status !== 'Collected')) fail('All items must be prepared first.');
@@ -555,3 +680,4 @@ http.createServer(async (req, res) => {
 }).listen(Number(process.env.PORT ?? 3000), process.env.HOST || '127.0.0.1', function () {
   console.log(`Canteen Operations running at http://localhost:${this.address().port}`);
 });
+setInterval(() => { closeEndOfDayOrders().catch(() => {}); }, 60000).unref?.();

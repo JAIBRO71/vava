@@ -12,13 +12,15 @@ Everything runs on one computer and stores data in local JSON files. There is no
 
 **Dashboard**
 
-- Menu and stock management, including item photos and kitchen assignment
+- Menu and stock management, including item descriptions, photos and kitchen assignment
+- AI food photos: **Generate AI image** in the item editor builds a prompt from the item name + description and fetches a photo from a free online image generator (needs internet; a clear error shows when offline or unavailable). Manual JPG/PNG/WebP upload remains the fallback
 - Cash billing counter and paid receipts: orders are sent to kitchens immediately when placed, and cash payment is confirmed separately when the student arrives
-- Separate kitchen tickets, with each dish on a ticket able to be marked ready individually (even before payment); an order becomes ready once every item is prepared, and each prepared item can be collected on its own from the student app after payment; printing a kitchen ticket outputs date/time, the order number and each item with its own dish QR (staff scan it in the staff app to mark that dish ready), then the student pickup QR code at the end (billing receipts print without a QR)
+- Separate kitchen tickets, with each dish on a ticket able to be marked ready individually (even before payment); an order becomes ready once every item is prepared, and each prepared item can be collected on its own from the student app after payment; printing a kitchen ticket outputs date/time, the order number, order notes/pickup time if present, and each item with its own dish QR (staff scan it in the staff app to mark that dish ready), then the student pickup QR code at the end (billing receipts print without a QR)
 - Estimated ready times based on how long recent orders from the same kitchen took around the same time of day (last 30 days, ±60 minutes), falling back to that kitchen's 30-day average, then to queue length
 - Staff accounts in Settings: add/edit/deactivate staff, assign each to one kitchen, set or reset a 4–6 digit PIN
 - Overview "Staff work today" table and Settings staff list showing each person's orders worked, dishes ready and total quantity (today and all time), with today's paid billing count for comparison
-- The Kitchen tickets board shows only today's open tickets (it starts clean each day and drops tickets once fully collected); older orders remain in billing history
+- The Kitchen tickets board shows only today's open tickets (it starts clean each day and drops tickets once fully collected), with a live per-kitchen **Open tickets at a glance** summary (open ticket counts, items still preparing, total quantity and oldest waiting time)
+- End-of-day auto-close: on the local day change (checked at startup, every minute and on each API request) leftover open tickets/orders from earlier days become `Closed` (with `closedAt`); they stay in billing, spending/transaction history and payment reports, and closed orders reject pay/prepare/collect actions
 - Payment reports
 - Theme selection, including seasonal packs and custom packs, with independent dashboard display mode
 - Display mode options: light and dark
@@ -26,9 +28,10 @@ Everything runs on one computer and stores data in local JSON files. There is no
 **Student app**
 
 - Student sign-in with Student ID + password (demo IDs from `fixtures/students.json`, locally stored salted scrypt password hashes, ready to swap for a college database later); the signed-in session is saved on the device and restored on launch, so students stay logged in until they use Switch student ID
-- Menu, search, categories, item detail, and cart
-- Order-ahead checkout: placing an order reserves stock and sends tickets to the kitchens immediately; the student pays cash at the billing counter when they arrive
-- Live order status polling with an estimated ready time; the Orders tab shows every order placed that calendar day, starts fresh (empty) on the next day, and can be filtered by status (Pending, Preparing, Ready, Collected)
+- Themed home screen with decorative shapes drawn from the dashboard theme palette, green scan/profile header buttons, menu descriptions, search, categories, favourites (saved per student on the device, retry with `♥ Favourites`), and cart
+- Richer cart: order notes/instructions, pickup time choice (ASAP or a later half-hour slot), Clear cart button, suggested add-ons ("Goes well with" items, preferring other kitchens), and Reorder from past orders/Transaction history
+- Order-ahead checkout: placing an order reserves stock and sends tickets to the kitchens immediately (with note and pickup time); the student pays cash at the billing counter when they arrive
+- Live order status polling with an estimated ready time; the Orders tab shows every order placed that calendar day, starts fresh (empty) on the next day, and can be filtered by status (Pending, Preparing, Ready, Collected); orders auto-closed at end of day show as `Closed` and stay in Transaction history
 - Local notification as soon as any item becomes Prepared while the app is open, even before payment (already-prepared items on first load do not notify)
 - Pickup QR scanner using the phone camera to collect each ready item individually after payment; the order becomes Collected once every item is picked up
 - Transaction history with Today, 7 days, 30 days, All time, and custom date ranges
@@ -40,7 +43,8 @@ Everything runs on one computer and stores data in local JSON files. There is no
 **Staff app (`staff-app/`)**
 
 - Staff sign-in with Staff ID + PIN (accounts managed in dashboard Settings); the session is remembered on the device until Log out
-- Kitchen-scoped dish scanner: scans the `canteen-ready` QR printed next to each dish on a kitchen ticket and marks only that dish ready; dishes from another kitchen are rejected
+- Continuous kitchen-scoped dish scanner: the camera stays live whenever the scanner is open; each scan shows a short auto-dismissing result banner (colour-coded success/info/error), then automatically re-arms for the next dish without a "Scan again" screen. Dishes from another kitchen or already-ready dishes are rejected/not double-counted
+- **Open kitchen tickets** list for the staff member's assigned kitchen (today only): order number, student, pickup/payment status, order note, items with quantity/status, and waiting time; refreshes with the work stats and pull-to-refresh
 - "Your work today" counts for the signed-in person: orders worked, dishes marked ready, total quantity, recent scans, and all-time totals — for comparison with the billing system
 - Dashboard branding and theme colours are read from the same dashboard settings
 
@@ -60,6 +64,7 @@ Environment variables:
 - `PORT` — defaults to `3000`
 - `HOST` — defaults to `127.0.0.1` (loopback only)
 - `CANTEEN_DATA_DIR` — data directory, defaults to `data/`
+- `CANTEEN_IMAGE_API` — base URL for the free AI food-image generator, defaults to `https://image.pollinations.ai/prompt` (override for testing or another compatible endpoint)
 
 To let a phone reach the backend, bind to all interfaces on a fixed port:
 
@@ -130,7 +135,7 @@ Printing uses the browser print dialog. Automatic printer routing is not impleme
 npm test
 ```
 
-The test uses a temporary data directory and verifies settings, preferences, student login/password change/session persistence, orders, historical estimates, spending history, pickup and dish QR codes, staff login/PIN, kitchen-scoped scanning, work counts and menu validation.
+The test uses a temporary data directory and verifies settings, preferences, student login/password change/session persistence, orders (including notes and pickup times), historical estimates, spending history, pickup and dish QR codes, staff login/PIN, kitchen-scoped scanning, open staff tickets, work counts, menu descriptions, AI image generation (mocked endpoint + offline error), end-of-day auto-close, and menu validation.
 
 Type-check the apps:
 

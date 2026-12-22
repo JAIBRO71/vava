@@ -7,10 +7,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
 
-type MenuItem = { id: string; name: string; price: number; stock: number; category: string; kitchenId: number; image?: string };
+type MenuItem = { id: string; name: string; description?: string; price: number; stock: number; category: string; kitchenId: number; image?: string };
 type OrderItem = MenuItem & { quantity: number; status?: string };
 type OrderTicket = { id: string; kitchenId: number; status: string; items: OrderItem[] };
-type Order = { id: string; number: number; studentId: string; total: number; payment: string; transactionId?: string; status: string; createdAt?: string; paidAt?: string; estimatedMinutes?: number; estimatedReadyAt?: string; items: OrderItem[]; tickets?: OrderTicket[] };
+type Order = { id: string; number: number; studentId: string; total: number; payment: string; transactionId?: string; status: string; createdAt?: string; paidAt?: string; closedAt?: string; note?: string; pickupAt?: string; estimatedMinutes?: number; estimatedReadyAt?: string; items: OrderItem[]; tickets?: OrderTicket[] };
 type SpendingRange = 'today' | '7d' | '30d' | 'all' | 'custom';
 type SpendingData = { studentId: string; from: string | null; to: string | null; orders: Order[]; summary: { totalSpent: number; pendingTotal: number; paidCount: number; pendingCount: number; itemCount: number } };
 type DemoStudent = { id: string; name: string; department: string; year: number };
@@ -48,6 +48,7 @@ type StudentPrefs = { mode: 'system' | 'light' | 'dark'; reduceMotion: boolean }
 const defaultStudentPrefs: StudentPrefs = { mode: 'system', reduceMotion: false };
 const DEVICE_PREFS_KEY = 'campus-canteen.device-prefs.v1';
 const LAST_STUDENT_KEY = 'campus-canteen.last-student.v1';
+const FAVOURITES_KEY = 'campus-canteen.favourites.v1';
 const ORDER_CHANNEL_ID = 'orders';
 Notifications.setNotificationHandler({
   handleNotification: async () => ({ shouldShowBanner: true, shouldShowList: true, shouldPlaySound: true, shouldSetBadge: false })
@@ -101,7 +102,9 @@ const kitchenLabels: Record<number, string> = { 1: 'South Indian', 2: 'Chinese',
 const emoji: Record<string, string> = { Breakfast: '🥘', Meals: '🍜', Snacks: '🥪', Drinks: '☕' };
 const rupees = (n: number) => '₹' + n.toLocaleString('en-IN', { maximumFractionDigits: 2 });
 function readyEstimate(order: Order) {
-  if (order.status === 'Ready' || order.status === 'Collected') return 'Ready';
+  if (order.status === 'Closed') return 'Closed';
+  if (order.status === 'Collected') return 'Collected';
+  if (order.status === 'Ready') return 'Ready';
   if ((order.items || []).some(i => i.status === 'Prepared')) return 'Some items ready';
   if (order.estimatedReadyAt) {
     const date = new Date(order.estimatedReadyAt);
@@ -187,12 +190,13 @@ function CartIcon({ active }: { active: boolean }) {
     <View style={[styles.cartWheel, { left: 21, backgroundColor: color }]} />
   </View>;
 }
-function ScanIcon() {
-  const { styles } = useBrand();
+function ScanIcon({ color }: { color?: string }) {
+  const { styles, colors, mode } = useBrand();
+  const iconColor = color || (mode === 'dark' ? colors.accent : colors.forest);
   return <View style={styles.scanIcon} accessibilityElementsHidden importantForAccessibility="no">
-    <View style={[styles.scanCorner, styles.scanTL]} /><View style={[styles.scanCorner, styles.scanTR]} />
-    <View style={[styles.scanCorner, styles.scanBL]} /><View style={[styles.scanCorner, styles.scanBR]} />
-    <View style={styles.scanLine} />
+    <View style={[styles.scanCorner, styles.scanTL, { borderColor: iconColor }]} /><View style={[styles.scanCorner, styles.scanTR, { borderColor: iconColor }]} />
+    <View style={[styles.scanCorner, styles.scanBL, { borderColor: iconColor }]} /><View style={[styles.scanCorner, styles.scanBR, { borderColor: iconColor }]} />
+    <View style={[styles.scanLine, { backgroundColor: iconColor }]} />
   </View>;
 }
 function SettingsIcon({ active }: { active: boolean }) {
@@ -454,6 +458,10 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
   const menuScroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const lastMenuTap = useRef(0);
   const [cart, setCart] = useState<Record<string, number>>({});
+  const [orderNote, setOrderNote] = useState('');
+  const [pickupAt, setPickupAt] = useState<string | null>(null);
+  const [favourites, setFavourites] = useState<string[]>([]);
+  const [favouritesOnly, setFavouritesOnly] = useState(false);
   const [orders, setOrders] = useState<Order[]>([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [ordersError, setOrdersError] = useState('');
@@ -514,6 +522,29 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
     return () => { active = false; };
   }, [sessionToken, persistSession]);
   useEffect(() => { loadMenu(); }, [loadMenu]);
+  useEffect(() => {
+    if (!studentId) { setFavourites([]); return; }
+    let active = true;
+    AsyncStorage.getItem(FAVOURITES_KEY).then(raw => {
+      if (!active) return;
+      let map: Record<string, string[]> = {};
+      try { map = raw ? JSON.parse(raw) : {}; } catch {}
+      setFavourites(Array.isArray(map[studentId]) ? map[studentId] : []);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [studentId]);
+  function toggleFavourite(id: string) {
+    setFavourites(current => {
+      const next = current.includes(id) ? current.filter(x => x !== id) : [...current, id];
+      AsyncStorage.getItem(FAVOURITES_KEY).then(raw => {
+        let map: Record<string, string[]> = {};
+        try { map = raw ? JSON.parse(raw) : {}; } catch {}
+        map[studentId] = next;
+        return AsyncStorage.setItem(FAVOURITES_KEY, JSON.stringify(map));
+      }).catch(() => {});
+      return next;
+    });
+  }
   useEffect(() => {
     if (!studentId) { setPrefsStatus(''); return; }
     let active = true;
@@ -579,7 +610,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
     persistSession(null);
     setEntry(''); setPassword(''); setLoginError('');
     setCurrentPassword(''); setNewPassword(''); setConfirmPassword(''); setPasswordError(''); setPasswordStatus('');
-    setCart({}); setOrders([]);
+    setCart({}); setOrderNote(''); setPickupAt(null); setFavouritesOnly(false); setOrders([]);
     setOrdersLoading(false); setOrdersError(''); setOrderFilter('all');
     setPrefsStatus(''); setSpending(null); setSpendingError(''); setSpendingRange('today'); setShowAllSpending(false); setTab('menu');
     if (token) api('students/logout', 'POST', undefined, token).catch(() => {});
@@ -665,10 +696,26 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
     return () => { active = false; clearInterval(timer); };
   }, [studentId, today, loadTodayOrders]);
   const filteredOrders = useMemo(() => orders.filter(o => matchesOrderFilter(o, orderFilter)), [orders, orderFilter]);
-  const shown = useMemo(() => menu.filter(i => (category === 'All' || i.category === category) && i.name.toLowerCase().includes(search.toLowerCase())), [menu, category, search]);
+  const shown = useMemo(() => menu.filter(i => (category === 'All' || i.category === category) && (!favouritesOnly || favourites.includes(i.id)) && `${i.name} ${i.category} ${i.description || ''}`.toLowerCase().includes(search.toLowerCase())), [menu, category, search, favouritesOnly, favourites]);
   const lines = menu.filter(i => (cart[i.id] || 0) > 0);
   const count = lines.reduce((n, i) => n + cart[i.id], 0);
   const total = lines.reduce((n, i) => n + i.price * cart[i.id], 0);
+  const cartKitchens = new Set(lines.map(i => i.kitchenId));
+  const addOns = (() => {
+    if (!lines.length) return [] as MenuItem[];
+    const available = menu.filter(i => i.stock > 0 && !(cart[i.id] > 0));
+    const otherKitchens = available.filter(i => !cartKitchens.has(i.kitchenId));
+    const sameKitchen = available.filter(i => cartKitchens.has(i.kitchenId) && !lines.some(l => l.category === i.category));
+    return [...otherKitchens, ...sameKitchen].slice(0, 4);
+  })();
+  const pickupSlots = (() => {
+    const slots: Date[] = [];
+    const d = new Date(Date.now() + 25 * 60000);
+    d.setSeconds(0, 0);
+    d.setMinutes(Math.ceil(d.getMinutes() / 30) * 30);
+    for (let i = 0; i < 4; i++) slots.push(new Date(d.getTime() + i * 30 * 60000));
+    return slots;
+  })();
   function selectTab(next: Tab) {
     if (next === 'menu') {
       const now = Date.now();
@@ -683,12 +730,30 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
   function quantity(item: MenuItem, delta: number) {
     setCart(c => ({ ...c, [item.id]: Math.max(0, Math.min(item.stock, (c[item.id] || 0) + delta)) }));
   }
+  function clearCart() {
+    setCart({}); setOrderNote(''); setPickupAt(null);
+  }
+  function reorder(order: Order) {
+    const next = { ...cart };
+    let added = 0, skipped = 0;
+    for (const line of order.items || []) {
+      const current = menu.find(m => m.id === line.id);
+      if (!current || current.stock < 1) { skipped++; continue; }
+      const before = next[current.id] || 0;
+      const target = Math.min(current.stock, before + Math.max(1, line.quantity));
+      if (target > before) added++;
+      next[current.id] = target;
+    }
+    if (!added) { Alert.alert('Nothing to reorder', 'Those items are no longer available on the menu.'); return; }
+    setCart(next); setTab('cart');
+    if (skipped) Alert.alert('Some items unavailable', skipped + (skipped === 1 ? ' item is' : ' items are') + ' no longer available and was left out of your cart.');
+  }
   async function placeOrder() {
     if (busy || !count) return;
     setBusy(true);
     try {
-      const order = await api<Order>('orders', 'POST', { studentId, items: lines.map(i => ({ id: i.id, quantity: cart[i.id] })) });
-      setOrders(o => [order, ...o.filter(existing => existing.id !== order.id)]); setOrderFilter('all'); setCart({}); setTab('orders'); loadSpending();
+      const order = await api<Order>('orders', 'POST', { studentId, items: lines.map(i => ({ id: i.id, quantity: cart[i.id] })), note: orderNote.trim(), ...(pickupAt ? { pickupAt } : {}) });
+      setOrders(o => [order, ...o.filter(existing => existing.id !== order.id)]); setOrderFilter('all'); clearCart(); setTab('orders'); loadSpending();
     } catch (e) { Alert.alert('Order could not be placed', e instanceof Error ? e.message : 'Please try again.'); }
     finally { setBusy(false); }
   }
@@ -697,6 +762,8 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
     return q ? <View style={styles.stepper}><Pressable onPress={() => quantity(item, -1)}><Text style={styles.stepText}>−</Text></Pressable><Text style={styles.stepText}>{q}</Text><Pressable onPress={() => quantity(item, 1)}><Text style={styles.stepText}>+</Text></Pressable></View> :
       <Pressable disabled={!item.stock} onPress={() => quantity(item, 1)} style={[styles.add, !item.stock && styles.disabled]}><Text style={styles.addText}>{item.stock ? '+ Add' : 'Sold out'}</Text></Pressable>;
   }
+  const headerIconBg = mode === 'dark' ? colors.forest : colors.accent;
+  const headerIconColor = readableOn(headerIconBg);
   if (!studentId) return <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} /><KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.login}>
     <View style={[styles.brandMark, { backgroundColor: colors.accent }]}>{logo ? <Image source={{ uri: logo }} style={styles.brandLogo} resizeMode="contain" /> : <Text style={styles.brandEmoji}>🍽️</Text>}</View>
     <Text style={styles.eyebrow}>{name.toUpperCase()}</Text><Text style={styles.loginTitle}>Your next meal, ready ahead.</Text>
@@ -710,25 +777,73 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
   return <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
     <View style={styles.header}><View style={styles.brandHeader}>{logo ? <Image source={{ uri: logo }} style={styles.headerLogo} resizeMode="contain" /> : null}<View style={styles.flex}><Text style={styles.eyebrow}>{name.toUpperCase()}</Text><Text style={styles.title}>{tab === 'menu' ? 'Food menu' : tab === 'cart' ? 'Your cart' : tab === 'orders' ? 'Your orders' : 'Settings'}</Text></View></View>
       <View style={styles.headerActions}>
-      <Pressable accessibilityRole="button" accessibilityLabel="Scan pickup receipt" onPress={() => setScannerOpen(true)} style={styles.avatar}><ScanIcon /></Pressable>
-      <Pressable accessibilityRole="button" accessibilityLabel="Open settings" onPress={() => setTab('settings')} style={styles.avatar}><Text style={styles.avatarText}>{student?.name.split(' ').map(n => n[0]).join('').slice(0, 2)}</Text></Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel="Scan pickup receipt" onPress={() => setScannerOpen(true)} style={[styles.avatar, { backgroundColor: headerIconBg }]}><ScanIcon color={headerIconColor} /></Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel="Open settings" onPress={() => setTab('settings')} style={[styles.avatar, { backgroundColor: headerIconBg }]}><Text style={[styles.avatarText, { color: headerIconColor }]}>{student?.name.split(' ').map(n => n[0]).join('').slice(0, 2)}</Text></Pressable>
       </View>
     </View>
-    {tab === 'menu' && <ScrollView ref={menuScroll} contentContainerStyle={[styles.scroll, { paddingBottom: count > 0 ? 92 + cartBarHeight + 16 : 20 + navHeight + 16 }]} keyboardShouldPersistTaps="handled" refreshControl={<RefreshControl refreshing={refreshing} onRefresh={pullRefresh} tintColor={mode === 'dark' ? colors.accent : colors.forest} colors={[colors.forest]} />}>
-      <View style={[styles.hero, { backgroundColor: colors.forest }]}><Text style={[styles.heroKicker, { color: colors.accent }]}>ORDER AHEAD</Text><Text style={styles.heroTitle}>Skip the lunch queue.</Text><Text style={styles.heroSub}>Choose your meal and collect at the canteen.</Text></View>
-      <TextInput style={styles.input} placeholder="Search food" value={search} onChangeText={setSearch} />
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>{[...new Set([...categories, ...menu.map(i => i.category)])].map(c => <Pressable key={c} onPress={() => setCategory(c)} style={[styles.chip, category === c && styles.chipActive, category === c && { backgroundColor: colors.accent, borderColor: colors.accent }]}><Text style={[styles.chipText, category === c && styles.chipTextActive]}>{c}</Text></Pressable>)}</ScrollView>
+    {tab === 'menu' && <View style={styles.homeWrap}>
+      <View pointerEvents="none" style={styles.homeDecor}>
+        <View style={[styles.decorBlob, { width: 250, height: 250, top: -80, right: -90, backgroundColor: colors.accent, opacity: 0.38 }]} />
+        <View style={[styles.decorBlob, { width: 180, height: 180, top: 150, left: -80, backgroundColor: colors.forest, opacity: 0.09 }]} />
+        <View style={[styles.decorBlob, { width: 130, height: 130, top: 330, right: -30, backgroundColor: colors.accent, opacity: 0.26 }]} />
+        <View style={[styles.decorBlob, { width: 90, height: 90, top: 470, left: -24, backgroundColor: colors.forest, opacity: 0.06 }]} />
+      </View>
+      <ScrollView ref={menuScroll} contentContainerStyle={[styles.scroll, { paddingBottom: count > 0 ? 92 + cartBarHeight + 16 : 20 + navHeight + 16 }]} keyboardShouldPersistTaps="handled" refreshControl={<RefreshControl refreshing={refreshing} onRefresh={pullRefresh} tintColor={mode === 'dark' ? colors.accent : colors.forest} colors={[colors.forest]} />}>
+      <View style={[styles.hero, { backgroundColor: colors.forest }]}>
+        <View pointerEvents="none" style={[styles.heroBlob, { backgroundColor: colors.accent, opacity: 0.16 }]} />
+        <View pointerEvents="none" style={[styles.heroBlobSmall, { backgroundColor: colors.accent, opacity: 0.24 }]} />
+        <View pointerEvents="none" style={[styles.heroRing, { borderColor: colors.accent, opacity: 0.22 }]} />
+        <Text style={[styles.heroKicker, { color: colors.accent }]}>ORDER AHEAD</Text><Text style={styles.heroTitle}>Skip the lunch queue.</Text><Text style={styles.heroSub}>Choose your meal and collect at the canteen.</Text>
+        {!!favourites.length && <Pressable accessibilityRole="button" onPress={() => setFavouritesOnly(true)} style={[styles.heroFavPill, { backgroundColor: colors.accent }]}><Text style={[styles.heroFavText, { color: readableOn(colors.accent) }]}>♥ {favourites.length} favourite{favourites.length === 1 ? '' : 's'}</Text></Pressable>}
+      </View>
+      <TextInput style={styles.input} placeholder="Search food" placeholderTextColor="#89988e" value={search} onChangeText={setSearch} />
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+        {[...new Set([...categories, ...menu.map(i => i.category)])].map(c => <Pressable key={c} onPress={() => setCategory(c)} style={[styles.chip, category === c && styles.chipActive, category === c && { backgroundColor: colors.accent, borderColor: colors.accent }]}><Text style={[styles.chipText, category === c && styles.chipTextActive, category === c && { color: readableOn(colors.accent) }]}>{c}</Text></Pressable>)}
+        <Pressable onPress={() => setFavouritesOnly(v => !v)} style={[styles.chip, favouritesOnly && styles.chipActive, favouritesOnly && { backgroundColor: colors.accent, borderColor: colors.accent }]}><Text style={[styles.chipText, favouritesOnly && styles.chipTextActive, favouritesOnly && { color: readableOn(colors.accent) }]}>♥ Favourites{favourites.length ? ' · ' + favourites.length : ''}</Text></Pressable>
+      </ScrollView>
       <Text style={styles.sectionTitle}>Explore menu</Text>
       {loading ? <ActivityIndicator color={mode === 'dark' ? colors.accent : colors.forest} /> : error ? <View><Text style={styles.error}>{error}</Text><Action title="Retry" onPress={loadMenu} /></View> :
-        <View style={styles.grid}>{shown.map((item, index) => <View key={item.id} style={styles.card}><EnterAnimation reduced={reducedMotion} delay={Math.min(index, 5) * 35}><FoodPhoto item={item} /><View style={styles.cardBody}><Text style={styles.category}>{item.category}</Text><Text style={styles.itemName}>{item.name}</Text><Text style={styles.price}>{rupees(item.price)}</Text><Stepper item={item} /></View></EnterAnimation></View>)}</View>}
-      {!loading && !error && !shown.length && <Text style={styles.sub}>No matching items.</Text>}
-    </ScrollView>}
-    {tab === 'cart' && <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: 20 + navHeight + 16 }]}>
+        <View style={styles.grid}>{shown.map((item, index) => {
+          const isFav = favourites.includes(item.id);
+          return <View key={item.id} style={styles.card}><EnterAnimation reduced={reducedMotion} delay={Math.min(index, 5) * 35}><FoodPhoto item={item} /><View style={styles.cardBody}>
+            <View style={styles.cardTopRow}><Text style={styles.category}>{item.category}</Text><Pressable accessibilityRole="button" accessibilityLabel={isFav ? 'Remove from favourites' : 'Add to favourites'} hitSlop={8} onPress={() => toggleFavourite(item.id)}><Text style={[styles.favIcon, { color: isFav ? (mode === 'dark' ? colors.accent : colors.forest) : '#89988e' }]}>{isFav ? '♥' : '♡'}</Text></Pressable></View>
+            <Text style={styles.itemName}>{item.name}</Text>
+            {!!item.description && <Text style={styles.itemDescription} numberOfLines={2}>{item.description}</Text>}
+            <Text style={styles.price}>{rupees(item.price)}</Text><Stepper item={item} />
+          </View></EnterAnimation></View>;
+        })}</View>}
+      {!loading && !error && !shown.length && <Text style={styles.sub}>{favouritesOnly ? 'No favourites yet. Tap ♡ on a dish to save it here.' : 'No matching items.'}</Text>}
+      </ScrollView>
+    </View>}
+    {tab === 'cart' && <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: 20 + navHeight + 16 }]} keyboardShouldPersistTaps="handled">
       {!lines.length ? <Text style={styles.sub}>Your cart is empty. Add food from the menu.</Text> : <>
+        <View style={styles.total}><Text style={styles.sectionTitle}>{count} {count === 1 ? 'item' : 'items'}</Text><Pressable accessibilityRole="button" onPress={clearCart} style={styles.clearCartButton}><Text style={[styles.clearCartText, { color: mode === 'dark' ? colors.accent : colors.forest }]}>Clear cart</Text></Pressable></View>
         {lines.map(item => <View key={item.id} style={styles.cartRow}><View style={styles.flex}><Text style={styles.itemName}>{item.name}</Text><Text style={styles.sub}>{rupees(item.price)} each</Text></View><Stepper item={item} /></View>)}
+        <View style={styles.pickupBox}>
+          <Text style={styles.label}>Pickup time</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+            <Pressable accessibilityRole="button" accessibilityState={{ selected: pickupAt === null }} onPress={() => setPickupAt(null)} style={[styles.chip, pickupAt === null && styles.chipActive, pickupAt === null && { backgroundColor: colors.accent, borderColor: colors.accent }]}><Text style={[styles.chipText, pickupAt === null && styles.chipTextActive, pickupAt === null && { color: readableOn(colors.accent) }]}>ASAP</Text></Pressable>
+            {pickupSlots.map(slot => {
+              const iso = slot.toISOString();
+              const active = pickupAt === iso;
+              return <Pressable key={iso} accessibilityRole="button" accessibilityState={{ selected: active }} onPress={() => setPickupAt(iso)} style={[styles.chip, active && styles.chipActive, active && { backgroundColor: colors.accent, borderColor: colors.accent }]}><Text style={[styles.chipText, active && styles.chipTextActive, active && { color: readableOn(colors.accent) }]}>{clockTime(iso)}</Text></Pressable>;
+            })}
+          </ScrollView>
+          <Text style={styles.note}>{pickupAt ? 'Kitchen will aim for pickup around ' + clockTime(pickupAt) + '.' : 'ASAP — the kitchen starts preparing right away.'}</Text>
+        </View>
+        <Text style={styles.label}>Order note (optional)</Text>
+        <TextInput value={orderNote} onChangeText={setOrderNote} placeholder="e.g. less spicy, no onion" placeholderTextColor="#89988e" style={[styles.input, styles.noteInput]} maxLength={200} multiline />
         <View style={styles.total}><Text style={styles.sectionTitle}>Total</Text><Text style={styles.sectionTitle}>{rupees(total)}</Text></View>
         <Text style={styles.sub}>Cash at billing counter · Your order goes straight to the kitchen. Pay when you arrive to collect it.</Text>
         <Action title={busy ? 'Placing order…' : 'Place order · ' + rupees(total)} disabled={busy} onPress={placeOrder} />
+        {!!addOns.length && <View style={styles.addOnsBox}>
+          <Text style={styles.sectionTitle}>Goes well with</Text>
+          <Text style={styles.note}>Suggested add-ons from the canteen menu.</Text>
+          {addOns.map(item => <View key={item.id} style={styles.addOnRow}>
+            <View style={styles.flex}><Text style={styles.itemName}>{item.name}</Text><Text style={styles.sub}>{rupees(item.price)} · {kitchenLabels[item.kitchenId] || item.category}</Text></View>
+            <Pressable accessibilityRole="button" onPress={() => quantity(item, 1)} style={[styles.addOnButton, { backgroundColor: colors.forest }]}><Text style={[styles.addOnButtonText, { color: readableOn(colors.forest) }]}>+ Add</Text></Pressable>
+          </View>)}
+        </View>}
       </>}
     </ScrollView>}
     {tab === 'orders' && <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: 20 + navHeight + 16 }]} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={pullRefresh} tintColor={mode === 'dark' ? colors.accent : colors.forest} colors={[colors.forest]} />}>
@@ -753,15 +868,22 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
       </ScrollView>
       {!ordersLoading && !ordersError && !orders.length && <Text style={styles.sub}>No orders yet today. Add food from the menu to place one.</Text>}
       {!!orders.length && !filteredOrders.length && !ordersLoading && <Text style={styles.sub}>No {orderFilters.find(([key]) => key === orderFilter)?.[1].toLowerCase()} orders today.</Text>}
-      {filteredOrders.map(o => <View key={o.id} style={styles.orderCard}><View style={styles.total}><Text style={styles.sectionTitle}>#{o.number}</Text><Text style={styles.status}>{o.status}</Text></View>
+      {filteredOrders.map(o => <View key={o.id} style={styles.orderCard}><View style={styles.total}><Text style={styles.sectionTitle}>#{o.number}</Text><Text style={[styles.status, o.status === 'Closed' && { backgroundColor: mode === 'dark' ? '#3a3f48' : '#eceee8', color: mode === 'dark' ? '#c3cad4' : '#5b665f' }]}>{o.status}</Text></View>
         {!!o.createdAt && <Text style={styles.note}>Ordered at {clockTime(o.createdAt)}</Text>}
+        {!!o.pickupAt && <Text style={styles.note}>Pickup time: {clockTime(o.pickupAt)}</Text>}
+        {!!o.note && <Text style={styles.note}>Note: {o.note}</Text>}
         {o.items.map(i => <Text key={i.id} style={styles.sub}>{i.quantity} × {i.name}{i.status === 'Prepared' ? ' · Ready' : i.status === 'Collected' ? ' · Picked up' : ''}</Text>)}
         <Text style={styles.price}>{rupees(o.total)} · {o.payment}</Text>
         {!!readyEstimate(o) && <Text style={styles.sub}>Estimated ready: {readyEstimate(o)}</Text>}
-        {o.status === 'Preparing' && !!itemNames(o, ['Prepared']) && <Text style={styles.note}>Ready now: {itemNames(o, ['Prepared'])} — {o.payment === 'Paid' ? 'scan the pickup QR on your kitchen ticket to collect.' : 'pay at the billing counter when you arrive.'}</Text>}
-        {o.status !== 'Collected' && !!itemNames(o, ['Collected']) && <Text style={styles.note}>Picked up: {itemNames(o, ['Collected'])}</Text>}
+        {o.status === 'Closed' ? <Text style={styles.note}>Closed automatically at the end of the day. It stays in Transaction history.</Text> : <>
+          {o.status === 'Preparing' && !!itemNames(o, ['Prepared']) && <Text style={styles.note}>Ready now: {itemNames(o, ['Prepared'])} — {o.payment === 'Paid' ? 'scan the pickup QR on your kitchen ticket to collect.' : 'pay at the billing counter when you arrive.'}</Text>}
+          {o.status !== 'Collected' && !!itemNames(o, ['Collected']) && <Text style={styles.note}>Picked up: {itemNames(o, ['Collected'])}</Text>}
+          {o.payment !== 'Paid' && <Text style={styles.note}>{o.status === 'Ready' ? 'Your food is ready — pay at the billing counter to collect it.' : 'Kitchen is preparing your order. Pay at the billing counter when you arrive.'}</Text>}
+        </>}
         {o.transactionId && <Text style={styles.note}>Transaction ID: {o.transactionId}</Text>}
-        {o.payment !== 'Paid' && <Text style={styles.note}>{o.status === 'Ready' ? 'Your food is ready — pay at the billing counter to collect it.' : 'Kitchen is preparing your order. Pay at the billing counter when you arrive.'}</Text>}
+        <View style={styles.orderActionsRow}>
+          <Pressable accessibilityRole="button" onPress={() => reorder(o)} style={[styles.outlineButton, styles.smallButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}><Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Reorder</Text></Pressable>
+        </View>
       </View>)}
     </ScrollView>}
     {tab === 'settings' && <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: 20 + navHeight + 16 }]}>
@@ -846,7 +968,8 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
           {(showAllSpending ? spending.orders : spending.orders.slice(0, 5)).map(o => <View key={o.id} style={[styles.spendingRow, { borderTopColor: mode === 'dark' ? '#3a3f48' : '#e5eae0' }]}>
             <View style={styles.flex}>
               <Text style={[styles.spendingRowTitle, { color: mode === 'dark' ? '#f1f3f6' : '#21332c' }]}>#{o.number} · {shortDate(o.paidAt || o.createdAt)}</Text>
-              <Text style={styles.note}>{o.payment} · {o.items.reduce((n, i) => n + i.quantity, 0)} items</Text>
+              <Text style={styles.note}>{(o.status === 'Closed' ? 'Closed · ' : '') + o.payment + ' · ' + o.items.reduce((n, i) => n + i.quantity, 0) + ' items'}</Text>
+              <Pressable accessibilityRole="button" onPress={() => reorder(o)} hitSlop={6}><Text style={[styles.reorderLink, { color: mode === 'dark' ? colors.accent : colors.forest }]}>Reorder</Text></Pressable>
             </View>
             <Text style={[styles.price, o.payment !== 'Paid' && styles.spendingUnpaid]}>{rupees(o.total)}</Text>
           </View>)}
@@ -985,10 +1108,18 @@ const baseStyles = StyleSheet.create({
   targetGlow: { position: 'absolute', top: 6, left: 10, right: 10, height: 12, justifyContent: 'flex-end', backgroundColor: '#d9f28a30' },
   targetLine: { height: 2, backgroundColor: '#d9f28a', opacity: 0.95 },
   scroll: { padding: 16, gap: 14, paddingBottom: 28 },
-  hero: { backgroundColor: '#183c32', borderRadius: 20, padding: 22, gap: 7 },
+  hero: { backgroundColor: '#183c32', borderRadius: 20, padding: 22, gap: 7, overflow: 'hidden' },
   heroKicker: { color: '#d9f28a', fontSize: 10, fontWeight: '800', letterSpacing: 1.8 },
   heroTitle: { color: '#fff', fontSize: 27, fontWeight: '800', letterSpacing: -1 },
   heroSub: { color: '#c4d5c9', fontSize: 14, lineHeight: 20 },
+  heroBlob: { position: 'absolute', width: 150, height: 150, borderRadius: 75, right: -48, top: -58 },
+  heroBlobSmall: { position: 'absolute', width: 72, height: 72, borderRadius: 36, right: 68, bottom: -38 },
+  heroRing: { position: 'absolute', width: 120, height: 120, borderRadius: 60, borderWidth: 14, left: -44, bottom: -64 },
+  heroFavPill: { alignSelf: 'flex-start', borderRadius: 16, paddingHorizontal: 11, paddingVertical: 6, marginTop: 4 },
+  heroFavText: { fontSize: 11, fontWeight: '800' },
+  homeWrap: { flex: 1 },
+  homeDecor: { position: 'absolute', top: 0, left: 0, right: 0, height: 560, overflow: 'hidden' },
+  decorBlob: { position: 'absolute', borderRadius: 999 },
   chips: { gap: 8, paddingVertical: 3 },
   chip: { borderWidth: 1, borderColor: '#dbe2d7', borderRadius: 24, paddingHorizontal: 15, paddingVertical: 9, backgroundColor: '#fff' },
   chipActive: { backgroundColor: '#d9f28a', borderColor: '#d9f28a' },
@@ -1001,8 +1132,11 @@ const baseStyles = StyleSheet.create({
   photoFallback: { backgroundColor: '#e3eadc', alignItems: 'center', justifyContent: 'center' },
   foodEmoji: { fontSize: 42 },
   cardBody: { padding: 11, gap: 5 },
+  cardTopRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  favIcon: { fontSize: 17, fontWeight: '800', paddingHorizontal: 2 },
   category: { color: '#65736b', fontSize: 11, fontWeight: '600' },
   itemName: { color: '#21332c', fontSize: 16, fontWeight: '700' },
+  itemDescription: { color: '#65736b', fontSize: 12, lineHeight: 17 },
   price: { color: '#284b36', fontSize: 16, fontWeight: '800' },
   add: { borderWidth: 1, borderColor: '#96ad8c', borderRadius: 9, alignItems: 'center', padding: 8, marginTop: 3, backgroundColor: '#f3f7ed' },
   addText: { color: '#285343', fontWeight: '800', fontSize: 13 },
@@ -1030,6 +1164,17 @@ const baseStyles = StyleSheet.create({
   navLabel: { color: '#65736b', fontSize: 11, fontWeight: '600' },
   navActive: { color: '#285b3a', fontWeight: '800' },
   cartRow: { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: '#fff', padding: 14, borderRadius: 14 },
+  clearCartButton: { paddingHorizontal: 8, paddingVertical: 6 },
+  clearCartText: { fontSize: 13, fontWeight: '800' },
+  pickupBox: { backgroundColor: '#fff', borderRadius: 14, borderWidth: 1, borderColor: '#dfe4db', padding: 14, gap: 8 },
+  noteInput: { minHeight: 70, textAlignVertical: 'top' },
+  addOnsBox: { backgroundColor: '#fff', borderRadius: 14, borderWidth: 1, borderColor: '#dfe4db', padding: 14, gap: 10, marginTop: 6 },
+  addOnRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  addOnButton: { borderRadius: 9, paddingHorizontal: 12, paddingVertical: 8 },
+  addOnButtonText: { fontSize: 12, fontWeight: '800' },
+  orderActionsRow: { flexDirection: 'row', gap: 8, marginTop: 4 },
+  smallButton: { paddingVertical: 8, paddingHorizontal: 12, marginTop: 0 },
+  reorderLink: { fontSize: 12, fontWeight: '800', marginTop: 3 },
   total: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 },
   orderCard: { backgroundColor: '#fff', borderRadius: 16, borderWidth: 1, borderColor: '#dfe4db', padding: 16, gap: 7 },
   ticketBox: { borderTopWidth: 1, borderTopColor: '#e5eae0', marginTop: 6, paddingTop: 10, gap: 6 },
@@ -1069,8 +1214,8 @@ function readableOn(hex: string) {
 }
 function makeBrandStyles(colors: { forest: string; accent: string; bg: string }, dark: boolean): typeof baseStyles {
   const result = { ...baseStyles };
-  const surfaces = new Set(['header', 'card', 'chip', 'nav', 'floatingNav', 'cartRow', 'orderCard', 'segment']);
-  const text = new Set(['title', 'scanTitle', 'sectionTitle', 'itemName', 'loginTitle', 'sub', 'note', 'category', 'price', 'eyebrow', 'chipText', 'navLabel', 'navGlyph', 'label', 'segmentText']);
+  const surfaces = new Set(['header', 'card', 'chip', 'nav', 'floatingNav', 'cartRow', 'orderCard', 'segment', 'pickupBox', 'addOnsBox']);
+  const text = new Set(['title', 'scanTitle', 'sectionTitle', 'itemName', 'itemDescription', 'loginTitle', 'sub', 'note', 'category', 'price', 'eyebrow', 'chipText', 'navLabel', 'navGlyph', 'label', 'segmentText']);
   const primary = new Set(['action', 'hero', 'stepper', 'cartBar', 'cameraFrame', 'cameraCurtain', 'scannerLayer']);
   const accent = new Set(['brandMark', 'chipActive', 'cartBarButton', 'targetLine', 'targetCorner']);
   const primaryText = new Set(['actionText', 'heroTitle', 'stepText', 'cartBarTotal']);
@@ -1078,7 +1223,7 @@ function makeBrandStyles(colors: { forest: string; accent: string; bg: string },
   for (const [key, original] of Object.entries(baseStyles)) {
     const style = { ...original } as Record<string, unknown>;
     if (dark && surfaces.has(key)) { style.backgroundColor = '#25282e'; if ('borderColor' in style) style.borderColor = '#41454d'; if ('borderBottomColor' in style) style.borderBottomColor = '#41454d'; }
-    if (dark && text.has(key)) style.color = ['sub', 'note', 'category', 'eyebrow', 'navLabel', 'chipText', 'segmentText'].includes(key) ? '#b7bec9' : '#f1f3f6';
+    if (dark && text.has(key)) style.color = ['sub', 'note', 'category', 'eyebrow', 'navLabel', 'chipText', 'segmentText', 'itemDescription'].includes(key) ? '#b7bec9' : '#f1f3f6';
     if (dark && key === 'input') { style.backgroundColor = '#25282e'; style.color = '#f1f3f6'; style.borderColor = '#41454d'; }
     if (primary.has(key)) style.backgroundColor = colors.forest;
     if (accent.has(key)) { if ('borderColor' in style) style.borderColor = colors.accent; if (key !== 'targetCorner') style.backgroundColor = colors.accent; }

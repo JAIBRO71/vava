@@ -102,3 +102,18 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline-color:
 .ticket-item-qr{flex:none}
 .item-qr{display:block;width:19mm;height:19mm;overflow:visible}
 .ticket-qr-caption{font-size:11px;margin:8px 0 0!important}
+.dialog form textarea,.editor-fields textarea{border:1px solid #d7dfd4;border-radius:9px;background:#fff;color:var(--ink);padding:10px 12px;font:inherit;font-size:14px;resize:vertical;min-height:72px}
+:root[data-mode=dark] .dialog form textarea{background:var(--paper);color:var(--ink);border-color:var(--line)}
+.item-description{display:block;color:var(--muted);font-size:11px;font-weight:400;margin-top:2px;white-space:normal;max-width:340px}
+.preview-description{color:#65736b;font-size:12px;line-height:1.45;margin:0;min-height:0}
+.ai-photo-button{width:100%;justify-content:center}
+.open-summary{margin-bottom:22px}
+.open-ticket-card{gap:5px}
+.open-card-head{display:flex;align-items:center;gap:9px}
+.open-card-name{font-size:15px;font-weight:700;color:var(--ink)}
+.ticket-kitchen-meta{display:block;color:var(--muted);font-size:11px;font-weight:600;margin-top:2px}
+.ticket-meta{display:flex;flex-wrap:wrap;gap:4px 12px;color:var(--muted);font-size:12px;margin:4px 0 2px}
+.ticket-note{background:var(--tint);border:1px solid var(--edge);border-radius:8px;padding:7px 9px;font-size:12px;color:var(--ink);margin:6px 0}
+.ticket-items{list-style:none;padding:0;margin:8px 0;display:grid;gap:6px}
+.order-note{background:var(--tint);border:1px solid var(--edge);border-radius:8px;padding:8px 10px;font-size:13px;color:var(--ink);margin:6px 0}
+.ticket-note-print{font-weight:700;font-size:12px;border:1px dashed #000;padding:4px;margin:6px 0}

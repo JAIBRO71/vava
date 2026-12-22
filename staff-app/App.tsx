@@ -8,6 +8,9 @@ import Constants from 'expo-constants';
 type Staff = { id: string; name: string; staffId: string; kitchenId: number; active: boolean };
 type OrderItem = { id: string; name: string; quantity: number; kitchenId: number; status?: string };
 type Order = { id: string; number: number; status: string; items: OrderItem[] };
+type OpenTicketItem = { id: string; name: string; quantity: number; status: string; preparedAt?: string | null };
+type OpenTicket = { id: string; orderId: string; orderNumber: number; studentId: string; status: string; payment: string; createdAt: string; estimatedReadyAt?: string | null; pickupAt?: string | null; note?: string; items: OpenTicketItem[] };
+type ScanBanner = { kind: 'success' | 'info' | 'error'; title: string; detail: string; meta?: string; note?: string };
 type StaffWorkEntry = { orderId: string; orderNumber: number; itemId: string; itemName: string; quantity: number; preparedAt: string; kitchenId: number };
 type WorkCounts = { orders: number; dishes: number; quantity: number };
 type StaffStats = { today: WorkCounts & { recent: StaffWorkEntry[] }; allTime: WorkCounts };
@@ -30,6 +33,21 @@ function clockTime(value?: string) {
   if (!value) return '';
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+function waitingLabel(value?: string) {
+  if (!value) return '';
+  const t = new Date(value).getTime();
+  if (!Number.isFinite(t)) return '';
+  const m = Math.max(0, Math.floor((Date.now() - t) / 60000));
+  return m < 1 ? 'just now' : m < 60 ? m + ' min' : Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+}
+function ticketStatusLabel(status: string) { return status === 'Prepared' ? 'Ready for pickup' : status; }
+function itemStatusLabel(status?: string) { return status === 'Prepared' ? 'Ready' : status === 'Collected' ? 'Picked up' : 'Waiting'; }
+function withAlpha(hex: string, alpha: number) {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return hex;
+  const [r, g, b] = [0, 2, 4].map(i => parseInt(clean.slice(i, i + 2), 16));
+  return `rgba(${r},${g},${b},${alpha})`;
 }
 function emptyStats(): StaffStats {
   return { today: { orders: 0, dishes: 0, quantity: 0, recent: [] }, allTime: { orders: 0, dishes: 0, quantity: 0 } };
@@ -120,13 +138,20 @@ function StaffScanner({ session, onStatsRefresh, onSessionExpired }: { session: 
   const { styles, mode, colors } = useBrand();
   const reducedMotion = useReducedMotion();
   const [permission, requestPermission] = useCameraPermissions();
-  const [marked, setMarked] = useState<{ order: Order; item: OrderItem; already: boolean } | null>(null);
-  const [message, setMessage] = useState('');
+  const [banner, setBanner] = useState<ScanBanner | null>(null);
   const [busy, setBusy] = useState(false);
+  const [armed, setArmed] = useState(true);
   const locked = useRef(false);
+  const rearmTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (rearmTimer.current) clearTimeout(rearmTimer.current); }, []);
+  function scheduleRearm(delay: number) {
+    if (rearmTimer.current) clearTimeout(rearmTimer.current);
+    rearmTimer.current = setTimeout(() => { locked.current = false; setBanner(null); setArmed(true); }, delay);
+  }
   async function scan(result: BarcodeScanningResult) {
-    if (locked.current || busy) return;
-    locked.current = true; setBusy(true); setMessage('');
+    if (!armed || locked.current || busy) return;
+    locked.current = true; setArmed(false); setBusy(true); setBanner(null);
+    let delay = 2400;
     try {
       const match = /^canteen-ready:([0-9a-f-]{36}):([^:]+)$/i.exec(result.data.trim());
       if (!match) throw new Error('This is not a dish QR. Scan the QR printed next to a dish on the kitchen ticket.');
@@ -136,35 +161,43 @@ function StaffScanner({ session, onStatsRefresh, onSessionExpired }: { session: 
       if (!scanned) throw new Error('That dish is not part of this order.');
       if (scanned.kitchenId !== session.staff.kitchenId) throw new Error('This dish belongs to ' + kitchenLabel(scanned.kitchenId) + '. You are assigned to ' + kitchenLabel(session.staff.kitchenId) + '.');
       if (scanned.status === 'Collected') throw new Error('That dish has already been picked up.');
-      if (scanned.status === 'Prepared') { setMarked({ order, item: scanned, already: true }); return; }
+      if (scanned.status === 'Prepared') {
+        setBanner({ kind: 'info', title: 'Order #' + order.number, detail: scanned.quantity + ' × ' + scanned.name, meta: kitchenLabel(scanned.kitchenId) + ' kitchen · ' + order.status, note: 'Already ready — not counted again.' });
+        delay = 1900;
+        return;
+      }
       const updated = await api<Order>('orders/' + orderId + '/items/' + encodeURIComponent(itemId) + '/prepare', 'POST', undefined, session.token);
-      setMarked({ order: updated, item: updated.items.find(i => i.id === itemId) || scanned, already: false });
+      const item = updated.items.find(i => i.id === itemId) || scanned;
+      setBanner({ kind: 'success', title: 'Order #' + updated.number, detail: item.quantity + ' × ' + item.name, meta: kitchenLabel(item.kitchenId) + ' kitchen · ' + updated.status, note: 'Marked ready. The student will be notified.' });
+      delay = 1900;
       onStatsRefresh();
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) { onSessionExpired(e.message || 'Your staff session ended. Sign in again.'); return; }
-      setMessage(e instanceof Error ? e.message : 'Could not mark the dish ready.');
-    } finally { setBusy(false); }
+      setBanner({ kind: 'error', title: 'Could not mark ready', detail: e instanceof Error ? e.message : 'Could not mark the dish ready.' });
+      delay = 2800;
+    } finally {
+      setBusy(false);
+      scheduleRearm(delay);
+    }
   }
-  function scanAgain() { locked.current = false; setMarked(null); setMessage(''); }
-  if (marked) return <View style={styles.resultCard}>
-    <View style={styles.resultRow}><Text style={styles.cardTitle}>Order #{marked.order.number}</Text><Text style={styles.resultLabel}>{marked.already ? 'Already ready' : 'Marked ready'}</Text></View>
-    <Text style={styles.resultValue}>{marked.item.quantity} × {marked.item.name}</Text>
-    <Text style={styles.resultLabel}>{kitchenLabel(marked.item.kitchenId)} kitchen · {marked.order.status}</Text>
-    <Text style={styles.sub}>{marked.already ? 'This dish was already marked ready.' : 'Dish marked ready. The student will be notified.'}</Text>
-    <Action title="Scan next dish" onPress={scanAgain} />
-  </View>;
-  if (message) return <View style={styles.resultCard}><Text style={styles.error}>{message}</Text><Action title="Scan again" onPress={scanAgain} /></View>;
   if (!permission?.granted) return <View style={styles.resultCard}>
-    <Text style={styles.sub}>Camera access is needed to scan dish QRs.</Text>
-    <Action title="Allow camera" onPress={() => { requestPermission().catch(() => setMessage('Camera permission is unavailable.')); }} />
+    <Text style={styles.sub}>Camera access is needed to scan dish QRs. Once allowed, the scanner stays live while this screen is open.</Text>
+    {banner?.kind === 'error' && <Text style={styles.error}>{banner.detail}</Text>}
+    <Action title="Allow camera" onPress={() => { requestPermission().catch(() => setBanner({ kind: 'error', title: 'Camera unavailable', detail: 'Camera permission is unavailable.' })); }} />
   </View>;
   return <View style={styles.scannerCard}>
     <View style={styles.cameraFrame}>
-      <CameraView style={styles.camera} facing="back" zoom={0} ratio="4:3" barcodeScannerSettings={{ barcodeTypes: ['qr'] }} onBarcodeScanned={busy ? undefined : scan} />
+      <CameraView style={styles.camera} facing="back" zoom={0} ratio="4:3" barcodeScannerSettings={{ barcodeTypes: ['qr'] }} onBarcodeScanned={armed && !busy ? scan : undefined} />
       <ScanGuides reduced={reducedMotion} />
+      {busy && <View pointerEvents="none" style={styles.scanBusy}><ActivityIndicator color={mode === 'dark' ? colors.accent : colors.forest} /></View>}
+      {banner && <View pointerEvents="none" style={[styles.scanBanner, { backgroundColor: banner.kind === 'error' ? '#a3332b' : withAlpha(colors.forest, 0.95), borderColor: banner.kind === 'error' ? '#ffb4a8' : colors.accent }]}>
+        <Text style={styles.scanBannerTitle}>{banner.title}</Text>
+        <Text style={styles.scanBannerDetail}>{banner.detail}</Text>
+        {!!banner.meta && <Text style={styles.scanBannerMeta}>{banner.meta}</Text>}
+        {!!banner.note && <Text style={styles.scanBannerNote}>{banner.note}</Text>}
+      </View>}
     </View>
-    <Text style={styles.note}>Point the camera at the QR next to a dish on the kitchen ticket. Only that dish is marked ready.</Text>
-    {busy && <ActivityIndicator color={mode === 'dark' ? colors.accent : colors.forest} />}
+    <Text style={styles.note}>{banner ? 'Camera stays live — the next dish will be accepted automatically.' : 'Point the camera at the QR next to a dish on the kitchen ticket. Only that dish is marked ready.'}</Text>
   </View>;
 }
 function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSession | null; refreshBrand: () => Promise<void> }) {
@@ -175,13 +208,15 @@ function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSess
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
+  const [tickets, setTickets] = useState<OpenTicket[]>([]);
+  const [ticketsError, setTicketsError] = useState('');
   const sessionToken = session?.token || '';
   const persist = useCallback((next: StaffSession | null) => {
     setSession(next);
     if (next) AsyncStorage.setItem(STAFF_SESSION_KEY, JSON.stringify(next)).catch(() => {});
     else AsyncStorage.removeItem(STAFF_SESSION_KEY).catch(() => {});
   }, []);
-  const clearSession = useCallback((message = '') => { persist(null); setLoginError(message); setPin(''); }, [persist]);
+  const clearSession = useCallback((message = '') => { persist(null); setLoginError(message); setPin(''); setTickets([]); setTicketsError(''); }, [persist]);
   const refreshMe = useCallback(async (token: string) => {
     try {
       const result = await api<{ staff: Staff; stats: StaffStats }>('staff/me', 'GET', undefined, token);
@@ -195,13 +230,24 @@ function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSess
       if (e instanceof ApiError && (e.status === 401 || e.status === 403)) clearSession(e.message || 'Your staff session ended. Sign in again.');
     }
   }, [clearSession]);
+  const refreshTickets = useCallback(async (token: string) => {
+    try {
+      const result = await api<{ tickets: OpenTicket[] }>('staff/tickets', 'GET', undefined, token);
+      setTickets(result.tickets);
+      setTicketsError('');
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) clearSession(e.message || 'Your staff session ended. Sign in again.');
+      else setTicketsError(e instanceof Error ? e.message : 'Could not load open tickets.');
+    }
+  }, [clearSession]);
   useEffect(() => {
     if (!sessionToken) return;
     refreshMe(sessionToken);
-    const timer = setInterval(() => refreshMe(sessionToken), 15000);
-    const subscription = AppState.addEventListener('change', state => { if (state === 'active') refreshMe(sessionToken); });
+    refreshTickets(sessionToken);
+    const timer = setInterval(() => { refreshMe(sessionToken); refreshTickets(sessionToken); }, 15000);
+    const subscription = AppState.addEventListener('change', state => { if (state === 'active') { refreshMe(sessionToken); refreshTickets(sessionToken); } });
     return () => { clearInterval(timer); subscription.remove(); };
-  }, [sessionToken, refreshMe]);
+  }, [sessionToken, refreshMe, refreshTickets]);
   async function login() {
     if (!entryId.trim() || !pin.trim() || loginBusy) return;
     setLoginBusy(true); setLoginError('');
@@ -214,13 +260,13 @@ function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSess
   }
   async function logout() {
     const token = session?.token;
-    persist(null); setLoginError(''); setEntryId(''); setPin('');
+    persist(null); setLoginError(''); setEntryId(''); setPin(''); setTickets([]); setTicketsError('');
     if (token) api('staff/logout', 'POST', undefined, token).catch(() => {});
   }
   async function pullRefresh() {
     if (!session || refreshing) return;
     setRefreshing(true);
-    try { await Promise.all([refreshMe(session.token), refreshBrand().catch(() => {})]); }
+    try { await Promise.all([refreshMe(session.token), refreshTickets(session.token), refreshBrand().catch(() => {})]); }
     finally { setRefreshing(false); }
   }
   if (!session) return <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
@@ -264,7 +310,22 @@ function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSess
         </View>
       </View>
       <Text style={styles.note}>You can only mark ready dishes assigned to {kitchenLabel(session.staff.kitchenId)}. Scan the QR next to each dish on the printed kitchen ticket.</Text>
-      <StaffScanner session={session} onStatsRefresh={() => { refreshMe(session.token); }} onSessionExpired={message => clearSession(message)} />
+      <StaffScanner session={session} onStatsRefresh={() => { refreshMe(session.token); refreshTickets(session.token); }} onSessionExpired={message => clearSession(message)} />
+      <View style={styles.card}>
+        <View style={styles.ticketBoardHead}>
+          <View style={styles.flex}><Text style={styles.cardTitle}>Open kitchen tickets</Text><Text style={styles.note}>{kitchenLabel(session.staff.kitchenId)} · {tickets.length} open · today only</Text></View>
+        </View>
+        {!!ticketsError && <Text style={styles.error}>{ticketsError}</Text>}
+        {tickets.length ? tickets.map(ticket => <View key={ticket.id} style={[styles.openTicket, { borderTopColor: mode === 'dark' ? '#3a3f48' : '#e5eae0' }]}>
+          <View style={styles.openTicketHead}>
+            <Text style={styles.recentTitle}>#{ticket.orderNumber} · Opened {clockTime(ticket.createdAt)} · waiting {waitingLabel(ticket.createdAt)}</Text>
+            <View style={[styles.ticketBadge, { backgroundColor: ticket.status === 'Prepared' ? colors.accent : colors.forest }]}><Text style={[styles.ticketBadgeText, { color: readableOn(ticket.status === 'Prepared' ? colors.accent : colors.forest) }]}>{ticketStatusLabel(ticket.status)}</Text></View>
+          </View>
+          <Text style={styles.recentMeta}>Student {ticket.studentId}{ticket.pickupAt ? ' · Pickup ' + clockTime(ticket.pickupAt) : ''}{ticket.payment !== 'Paid' ? ' · Payment pending' : ''}</Text>
+          {!!ticket.note && <Text style={styles.ticketNote}>Note: {ticket.note}</Text>}
+          {ticket.items.map(item => <Text key={item.id} style={styles.ticketItemLine}>{item.quantity} × {item.name} · {itemStatusLabel(item.status)}</Text>)}
+        </View>) : <Text style={styles.sub}>No open tickets for {kitchenLabel(session.staff.kitchenId)} right now.</Text>}
+      </View>
       <View style={styles.card}>
         <Text style={styles.cardTitle}>Your work today</Text>
         <View style={styles.statGrid}>
@@ -349,6 +410,12 @@ const baseStyles = StyleSheet.create({
   scannerCard: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#dfe4db', borderRadius: 18, padding: 14, gap: 10 },
   cameraFrame: { width: '100%', aspectRatio: 3 / 4, maxHeight: 380, alignSelf: 'center', borderRadius: 18, overflow: 'hidden', backgroundColor: '#183c32' },
   camera: { flex: 1 },
+  scanBusy: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.18)' },
+  scanBanner: { position: 'absolute', left: 10, right: 10, bottom: 10, borderRadius: 12, borderWidth: 1, padding: 11, gap: 2 },
+  scanBannerTitle: { color: '#ffffff', fontSize: 14, fontWeight: '800' },
+  scanBannerDetail: { color: '#ffffff', fontSize: 15, fontWeight: '700' },
+  scanBannerMeta: { color: '#e3ece5', fontSize: 12, fontWeight: '600' },
+  scanBannerNote: { color: '#f2f8ec', fontSize: 12, lineHeight: 17 },
   scanOverlay: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, alignItems: 'center', justifyContent: 'center' },
   scanTarget: { width: 200, height: 200, borderRadius: 16, justifyContent: 'center' },
   targetCorner: { position: 'absolute', width: 32, height: 32, borderColor: '#d9f28a' },
@@ -372,6 +439,13 @@ const baseStyles = StyleSheet.create({
   recentTitle: { color: '#21332c', fontSize: 14, fontWeight: '700' },
   recentMeta: { color: '#65736b', fontSize: 12, marginTop: 2 },
   recentQty: { color: '#37643b', fontSize: 12, fontWeight: '700' },
+  ticketBoardHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  openTicket: { borderTopWidth: 1, paddingTop: 10, marginTop: 2, gap: 4 },
+  openTicketHead: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 },
+  ticketBadge: { borderRadius: 12, paddingHorizontal: 8, paddingVertical: 4 },
+  ticketBadgeText: { fontSize: 10, fontWeight: '800' },
+  ticketNote: { color: '#815816', backgroundColor: '#fff0d4', borderRadius: 8, paddingHorizontal: 8, paddingVertical: 5, fontSize: 12, fontWeight: '600' },
+  ticketItemLine: { color: '#435349', fontSize: 13, fontWeight: '600' },
   demoBox: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#dfe4db', borderRadius: 14, padding: 13, gap: 4, marginTop: 8 },
   demoTitle: { color: '#21332c', fontSize: 14, fontWeight: '800' },
   demoLine: { color: '#435349', fontSize: 13, fontWeight: '600' }
@@ -379,7 +453,7 @@ const baseStyles = StyleSheet.create({
 function makeBrandStyles(colors: ThemePackColors, dark: boolean): typeof baseStyles {
   const result = { ...baseStyles };
   const surfaces = new Set(['header', 'profileCard', 'scannerCard', 'resultCard', 'card', 'input', 'demoBox']);
-  const text = new Set(['title', 'loginTitle', 'cardTitle', 'itemName', 'resultValue', 'recentTitle', 'resultLabel', 'sub', 'note', 'eyebrow', 'recentMeta', 'statLabel', 'demoTitle', 'demoLine', 'label']);
+  const text = new Set(['title', 'loginTitle', 'cardTitle', 'itemName', 'resultValue', 'recentTitle', 'resultLabel', 'sub', 'note', 'eyebrow', 'recentMeta', 'statLabel', 'demoTitle', 'demoLine', 'label', 'ticketItemLine']);
   const muted = new Set(['sub', 'note', 'eyebrow', 'recentMeta', 'statLabel', 'resultLabel']);
   const primary = new Set(['action', 'cameraFrame', 'cameraCurtain']);
   const accent = new Set(['brandMark', 'targetLine', 'targetCorner']);
@@ -394,6 +468,7 @@ function makeBrandStyles(colors: ThemePackColors, dark: boolean): typeof baseSty
     if (dark && key === 'statCard') style.backgroundColor = '#30343b';
     if (dark && text.has(key)) style.color = muted.has(key) ? '#b7bec9' : '#f1f3f6';
     if (dark && key === 'input') { style.backgroundColor = '#25282e'; style.color = '#f1f3f6'; style.borderColor = '#41454d'; }
+    if (dark && key === 'ticketNote') { style.backgroundColor = '#3d3524'; style.color = '#ffe0a8'; }
     if (primary.has(key)) style.backgroundColor = colors.forest;
     if (accent.has(key)) { if ('borderColor' in style) style.borderColor = colors.accent; if (key !== 'targetCorner') style.backgroundColor = colors.accent; }
     if (accentText.has(key)) style.color = readableOn(colors.forest);

@@ -37,7 +37,9 @@ async function refresh() {
 }
 function toast(message) { const el = document.querySelector('#toast'); el.textContent = message; el.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 3000); }
 const kitchenName = id => state.kitchens.find(k => k.id === Number(id))?.name || 'Kitchen';
-function badge(label) { const cls = { Paid: 'green', Ready: 'green', Prepared: 'green', Active: 'green', Collected: 'muted', Inactive: 'muted', Preparing: 'amber', New: 'blue', Pending: 'amber', 'Awaiting payment': 'amber' }[label] || 'muted'; return `<span class="badge ${cls}"><i></i>${esc(label)}</span>`; }
+function badge(label) { const cls = { Paid: 'green', Ready: 'green', Prepared: 'green', Active: 'green', Available: 'green', Collected: 'muted', Closed: 'muted', Inactive: 'muted', Preparing: 'amber', New: 'blue', Pending: 'amber', 'Awaiting payment': 'amber' }[label] || 'muted'; return `<span class="badge ${cls}"><i></i>${esc(label)}</span>`; }
+function waitingMinutes(value) { const t = new Date(value).getTime(); return Number.isFinite(t) ? Math.max(0, Math.floor((Date.now() - t) / 60000)) : 0; }
+function waitingLabel(value) { const m = waitingMinutes(value); return m < 1 ? 'just now' : m < 60 ? m + ' min' : Math.floor(m / 60) + 'h ' + (m % 60) + 'm'; }
 function shell(content) {
   return `<div class="layout"><aside class="sidebar"><div class="brand"><div class="brand-mark">${state.settings.logo ? `<img src="${esc(state.settings.logo)}" alt="">` : icon('kitchen')}</div><div><strong>${esc(state.settings.name)}</strong><small>Operations console</small></div></div><div class="nav-label">WORKSPACE</div><nav>${nav.map(([id, title, glyph]) => `<button class="nav-item ${page === id ? 'active' : ''}" data-nav="${id}">${icon(glyph)}<span>${title}</span></button>`).join('')}</nav><div class="sidebar-bottom"><div class="location-mark">CC</div><div><strong>Canteen workspace</strong><small>Local demo</small></div></div></aside><main><header class="topbar"><div class="breadcrumb">Workspace <span>/</span> <b>${nav.find(n => n[0] === page)[1]}</b></div><div class="top-right"><span class="live"><i></i> Local system</span><div class="avatar">CC</div></div></header><div class="content">${content}</div></main></div>`;
 }
@@ -47,7 +49,9 @@ function orderRows(orders) {
   return `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Student ID</th><th>Time</th><th>Total</th><th>Payment</th><th>Status</th><th>Estimated ready</th><th></th></tr></thead><tbody>${orders.map(o => `<tr><td><b class="order-id">#${o.number}</b></td><td>${esc(o.studentId)}</td><td>${time(o.createdAt)}</td><td><b>${money(o.total)}</b></td><td>${badge(o.payment)}</td><td>${badge(o.status)}</td><td>${readyEstimate(o)}</td><td><button class="text-button" data-order="${esc(o.id)}">View</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 function readyEstimate(o) {
-  if (o.status === 'Ready' || o.status === 'Collected') return 'Ready';
+  if (o.status === 'Closed') return 'Closed';
+  if (o.status === 'Collected') return 'Collected';
+  if (o.status === 'Ready') return 'Ready';
   if (o.status === 'Preparing' && (o.items || []).some(i => i.status === 'Prepared')) return 'Some items ready';
   if (o.estimatedReadyAt) return new Date(o.estimatedReadyAt).getTime() <= Date.now() ? 'Due soon' : time(o.estimatedReadyAt);
   return o.estimatedMinutes ? '~' + o.estimatedMinutes + ' min after ordering' : '—';
@@ -63,18 +67,44 @@ function overview() {
   return heading('Operations overview', `A live view of your canteen’s daily activity.`, `<button class="primary" data-action="new-order">${icon('plus')} New order</button>`) +
     `<div class="date-line">${icon('clock')} ${dateLabel()}</div><div class="metrics">${metrics.map(([label, value, glyph, desc, color]) => `<article class="metric"><div class="metric-top"><span>${label}</span><div class="metric-icon ${color}">${icon(glyph)}</div></div><strong>${value}</strong><small>${desc}</small></article>`).join('')}</div>` +
     `<section class="panel"><div class="panel-heading"><div><div class="eyebrow">ORDER ACTIVITY</div><h2>Recent orders</h2></div><button class="secondary" data-nav="billing">View billing ${icon('arrow')}</button></div>${orderRows(state.orders.slice(0, 6))}</section>` +
-    `<section class="kitchen-section"><div class="section-title"><div><div class="eyebrow">PREPARATION</div><h2>Kitchen overview</h2></div><button class="text-button" data-nav="kitchens">View tickets ${icon('arrow')}</button></div><div class="kitchen-grid">${state.kitchens.map(k => { const tickets = orders.flatMap(o => o.tickets || []).filter(t => t.kitchenId === k.id && t.status !== 'Prepared' && t.status !== 'Collected'); return `<article class="kitchen-card"><div class="kitchen-code">${k.short}</div><strong>${esc(k.name)}</strong><small>${tickets.length} open ${tickets.length === 1 ? 'ticket' : 'tickets'} today</small></article>`; }).join('')}</div></section>` +
+    `<section class="kitchen-section"><div class="section-title"><div><div class="eyebrow">PREPARATION</div><h2>Kitchen overview</h2></div><button class="text-button" data-nav="kitchens">View tickets ${icon('arrow')}</button></div><div class="kitchen-grid">${state.kitchens.map(k => { const tickets = orders.flatMap(o => o.tickets || []).filter(t => t.kitchenId === k.id && t.status !== 'Prepared' && t.status !== 'Collected' && t.status !== 'Closed'); return `<article class="kitchen-card"><div class="kitchen-code">${k.short}</div><strong>${esc(k.name)}</strong><small>${tickets.length} open ${tickets.length === 1 ? 'ticket' : 'tickets'} today</small></article>`; }).join('')}</div></section>` +
     `<section class="panel staff-section"><div class="panel-heading"><div><div class="eyebrow">KITCHEN STAFF</div><h2>Staff work today</h2></div><span class="field-help">Billing today: ${paid.length} paid · ${orders.length} ${orders.length === 1 ? 'order' : 'orders'} placed</span></div><div class="table-wrap"><table><thead><tr><th>Staff</th><th>Kitchen</th><th>Orders worked</th><th>Dishes ready</th><th>Quantity</th><th>All time</th></tr></thead><tbody>${staff.length ? staff.map(s => { const t = s.stats?.today || { orders: 0, dishes: 0, quantity: 0 }; const a = s.stats?.allTime || { orders: 0, dishes: 0, quantity: 0 }; return `<tr><td><b>${esc(s.name)}</b>${s.active ? '' : ' <span class="badge muted"><i></i>Inactive</span>'}</td><td>${esc(kitchenName(s.kitchenId))}</td><td><b>${t.orders}</b></td><td>${t.dishes}</td><td>${t.quantity}</td><td>${a.orders} orders · ${a.dishes} dishes</td></tr>`; }).join('') : '<tr><td colspan="6"><div class="empty">No staff accounts yet.</div></td></tr>'}</tbody></table></div></section>`;
 }
 function menuPage() {
-  const items = state.menu.filter(i => (filter === 'All' || i.kitchenId === Number(filter)) && `${i.name} ${i.category}`.toLowerCase().includes(query.toLowerCase()));
-  return heading('Menu & stock', 'Manage food items, pricing and kitchen availability.', `<button class="primary" data-action="new-item">${icon('plus')} Add item</button>`) +
-    `<section class="panel"><div class="toolbar"><label class="search">${icon('search')}<input id="menu-search" placeholder="Search menu" value="${esc(query)}"></label><select id="kitchen-filter" aria-label="Filter by kitchen"><option value="All">All kitchens</option>${state.kitchens.map(k => `<option value="${k.id}" ${filter === String(k.id) ? 'selected' : ''}>${esc(k.name)}</option>`).join('')}</select></div><div class="table-wrap"><table><thead><tr><th>Item</th><th>Category</th><th>Kitchen</th><th>Price</th><th>Stock</th><th>Availability</th><th></th></tr></thead><tbody>${items.map(i => `<tr><td><div class="menu-item-cell"><span class="item-thumb">${photoMarkup(i.image, i.name)}</span><b>${esc(i.name)}</b></div></td><td>${esc(i.category)}</td><td>${esc(kitchenName(i.kitchenId))}</td><td>${money(i.price)}</td><td>${i.stock}</td><td>${badge(i.stock ? 'Ready' : 'Collected').replace(i.stock ? 'Ready' : 'Collected', i.stock ? 'Available' : 'Sold out')}</td><td><div class="row-actions"><button class="text-button" data-edit="${esc(i.id)}">${icon('edit')} Edit</button><button class="text-button delete-button" data-delete="${esc(i.id)}">Delete</button></div></td></tr>`).join('')}</tbody></table>${items.length ? '' : '<div class="empty">No matching items.</div>'}</div></section>`;
+  const items = state.menu.filter(i => (filter === 'All' || i.kitchenId === Number(filter)) && `${i.name} ${i.category} ${i.description || ''}`.toLowerCase().includes(query.toLowerCase()));
+  return heading('Menu & stock', 'Manage food items, pricing, descriptions, photos and kitchen availability.', `<button class="primary" data-action="new-item">${icon('plus')} Add item</button>`) +
+    `<section class="panel"><div class="toolbar"><label class="search">${icon('search')}<input id="menu-search" placeholder="Search menu" value="${esc(query)}"></label><select id="kitchen-filter" aria-label="Filter by kitchen"><option value="All">All kitchens</option>${state.kitchens.map(k => `<option value="${k.id}" ${filter === String(k.id) ? 'selected' : ''}>${esc(k.name)}</option>`).join('')}</select></div><div class="table-wrap"><table><thead><tr><th>Item</th><th>Category</th><th>Kitchen</th><th>Price</th><th>Stock</th><th>Availability</th><th></th></tr></thead><tbody>${items.map(i => `<tr><td><div class="menu-item-cell"><span class="item-thumb">${photoMarkup(i.image, i.name)}</span><div><b>${esc(i.name)}</b>${i.description ? `<small class="item-description">${esc(i.description)}</small>` : ''}</div></div></td><td>${esc(i.category)}</td><td>${esc(kitchenName(i.kitchenId))}</td><td>${money(i.price)}</td><td>${i.stock}</td><td>${badge(i.stock ? 'Ready' : 'Collected').replace(i.stock ? 'Ready' : 'Collected', i.stock ? 'Available' : 'Sold out')}</td><td><div class="row-actions"><button class="text-button" data-edit="${esc(i.id)}">${icon('edit')} Edit</button><button class="text-button delete-button" data-delete="${esc(i.id)}">Delete</button></div></td></tr>`).join('')}</tbody></table>${items.length ? '' : '<div class="empty">No matching items.</div>'}</div></section>`;
 }
 function billingPage() { return heading('Billing counter', 'Orders reach kitchens immediately. Confirm cash payments as students arrive.', `<button class="secondary" data-action="payment-report">Payment report</button> <button class="primary" data-action="new-order">${icon('plus')} New order</button>`) + `<section class="panel"><div class="panel-heading"><div><div class="eyebrow">BILLING</div><h2>All orders</h2></div></div>${orderRows(state.orders)}</section>`; }
 function kitchensPage() {
   const orders = state.orders.filter(o => today(o.createdAt));
-  return heading('Kitchen tickets', `Today only (${dateLabel()}) — clears automatically each day. Print a ticket and have staff scan each dish QR to mark it ready.`) + `<div class="toolbar kitchen-toolbar"><label>Kitchen view <select id="ticket-kitchen-filter"><option value="All">All kitchens</option>${state.kitchens.map(k => `<option value="${k.id}" ${kitchenView === String(k.id) ? 'selected' : ''}>${esc(k.name)}</option>`).join('')}</select></label><span class="live"><i></i> Live updates</span></div><div class="ticket-grid">${state.kitchens.filter(k => kitchenView === 'All' || k.id === Number(kitchenView)).map(k => { const tickets = orders.flatMap(o => (o.tickets || []).filter(t => t.kitchenId === k.id && t.status !== 'Collected').map(t => ({ ...t, order: o }))); return `<section class="panel ticket-column"><div class="ticket-heading"><div class="kitchen-code">${k.short}</div><h2>${esc(k.name)}</h2></div>${tickets.length ? tickets.map(t => { const itemStatus = i => (t.order.items.find(oi => oi.id === i.id) || {}).status || 'New'; const items = t.items.map(i => { const st = itemStatus(i); return `<li class="ticket-item"><span>${i.quantity} × ${esc(i.name)}</span>${st === 'Prepared' || st === 'Collected' ? badge(st === 'Prepared' ? 'Ready' : 'Collected') : `<button class="text-button" data-order-id="${esc(t.order.id)}" data-item-id="${esc(i.id)}">Mark ready</button>`}</li>`; }); const pendingCount = t.items.filter(i => { const st = itemStatus(i); return st !== 'Prepared' && st !== 'Collected'; }).length; return `<article class="ticket"><div class="ticket-head"><b>#${t.order.number}</b>${badge(t.status)}</div><ul class="ticket-items">${items.join('')}</ul><div class="ticket-actions"><button class="secondary" data-print="${esc(t.id)}">${icon('print')} Print</button>${pendingCount > 1 ? `<button class="text-button" data-prepare="${esc(t.id)}">Mark all ready</button>` : ''}</div></article>`; }).join('') : '<div class="empty">No open tickets today.</div>'}</section>`; }).join('')}</div>`;
+  const itemStatus = (ticket, line) => (ticket.order.items.find(oi => oi.id === line.id) || {}).status || 'New';
+  const perKitchen = state.kitchens.map(k => ({
+    kitchen: k,
+    tickets: orders.flatMap(o => (o.tickets || []).filter(t => t.kitchenId === k.id && t.status !== 'Collected' && t.status !== 'Closed').map(t => ({ ...t, order: o })))
+  }));
+  const totalOpen = perKitchen.reduce((n, entry) => n + entry.tickets.length, 0);
+  const summary = perKitchen.map(({ kitchen: k, tickets }) => {
+    const qty = tickets.reduce((n, t) => n + (t.items || []).reduce((a, i) => a + i.quantity, 0), 0);
+    const pendingQty = tickets.reduce((n, t) => n + (t.items || []).filter(i => { const st = itemStatus(t, i); return st !== 'Prepared' && st !== 'Collected'; }).reduce((a, i) => a + i.quantity, 0), 0);
+    const oldest = tickets.length ? tickets.reduce((a, t) => new Date(t.order.createdAt) < new Date(a.order.createdAt) ? t : a) : null;
+    return `<article class="kitchen-card open-ticket-card"><div class="open-card-head"><div class="kitchen-code">${k.short}</div><strong>${tickets.length} open ${tickets.length === 1 ? 'ticket' : 'tickets'}</strong></div><div class="open-card-name">${esc(k.name)}</div><small>${pendingQty} items still preparing · ${qty} total quantity</small><small>${oldest ? 'Oldest opened ' + time(oldest.order.createdAt) + ' · waiting ' + waitingLabel(oldest.order.createdAt) : 'All clear — no open tickets'}</small></article>`;
+  }).join('');
+  return heading('Kitchen tickets', `Today only (${dateLabel()}) — ${totalOpen} open ${totalOpen === 1 ? 'ticket' : 'tickets'}. Uncollected orders close automatically at the end of the day. Print a ticket and have staff scan each dish QR to mark it ready.`) +
+    `<section class="open-summary"><div class="section-title"><div><div class="eyebrow">OPEN TICKETS</div><h2>Open tickets at a glance</h2></div><span class="field-help">Live summary by kitchen · updates every 5 seconds</span></div><div class="kitchen-grid">${summary}</div></section>` +
+    `<div class="toolbar kitchen-toolbar"><label>Kitchen view <select id="ticket-kitchen-filter"><option value="All">All kitchens</option>${state.kitchens.map(k => `<option value="${k.id}" ${kitchenView === String(k.id) ? 'selected' : ''}>${esc(k.name)}</option>`).join('')}</select></label><span class="live"><i></i> Live updates</span></div><div class="ticket-grid">${perKitchen.filter(({ kitchen }) => kitchenView === 'All' || kitchen.id === Number(kitchenView)).map(({ kitchen: k, tickets }) => {
+      return `<section class="panel ticket-column"><div class="ticket-heading"><div class="kitchen-code">${k.short}</div><div><h2>${esc(k.name)}</h2><small class="ticket-kitchen-meta">${tickets.length} open ${tickets.length === 1 ? 'ticket' : 'tickets'}</small></div></div>${tickets.length ? tickets.map(t => {
+        const items = t.items.map(i => {
+          const st = itemStatus(t, i);
+          return `<li class="ticket-item"><span>${i.quantity} × ${esc(i.name)}</span>${st === 'Prepared' || st === 'Collected' ? badge(st === 'Prepared' ? 'Ready' : 'Collected') : `<button class="text-button" data-order-id="${esc(t.order.id)}" data-item-id="${esc(i.id)}">Mark ready</button>`}</li>`;
+        });
+        const pendingCount = t.items.filter(i => { const st = itemStatus(t, i); return st !== 'Prepared' && st !== 'Collected'; }).length;
+        const meta = [`Student ${esc(t.order.studentId)}`, `Opened ${time(t.order.createdAt)} · waiting ${waitingLabel(t.order.createdAt)}`];
+        if (t.order.pickupAt) meta.push(`Pickup ${time(t.order.pickupAt)}`);
+        if (t.order.payment !== 'Paid') meta.push('Payment pending');
+        return `<article class="ticket"><div class="ticket-head"><b>#${t.order.number}</b>${badge(t.status)}</div><div class="ticket-meta">${meta.map(text => `<span>${text}</span>`).join('')}</div>${t.order.note ? `<div class="ticket-note">Note: ${esc(t.order.note)}</div>` : ''}<ul class="ticket-items">${items.join('')}</ul><div class="ticket-actions"><button class="secondary" data-print="${esc(t.id)}">${icon('print')} Print</button>${pendingCount > 1 ? `<button class="text-button" data-prepare="${esc(t.id)}">Mark all ready</button>` : ''}</div></article>`;
+      }).join('') : `<div class="empty">No open tickets for ${esc(k.name)} today.</div>`}</section>`;
+    }).join('')}</div>`;
 }
 function render() { applyTheme(state.settings.theme); document.querySelector('#app').innerHTML = shell(({ overview, menu: menuPage, billing: billingPage, kitchens: kitchensPage, settings: settingsPage })[page]()); previewSettings(); }
 function openModal(title, content) { modal = title; document.querySelector('#modal-root').innerHTML = `<div class="overlay"><section class="dialog" role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="dialog-head"><h2>${esc(title)}</h2><button class="icon-button" data-action="close" aria-label="Close">${icon('close')}</button></div>${content}</section></div>`; }
@@ -93,8 +123,8 @@ function categoryOptions(selected) {
     categories.map(category => `<option value="${esc(category)}" ${category === selected ? 'selected' : ''}>${esc(category)}</option>`).join('');
 }
 function itemModal(id) {
-  const i = state.menu.find(x => x.id === id) || { name: '', category: '', price: '', stock: '', kitchenId: 1 };
-  openModal(id ? 'Edit menu item' : 'Add menu item', `<form id="item-form" data-id="${esc(id || '')}"><div class="editor-grid"><div class="editor-fields"><label>Item name<input name="name" required value="${esc(i.name)}"></label><label>Category<select name="category" required>${categoryOptions(i.category)}</select></label><div class="form-row"><label>Price (₹)<input name="price" type="number" min="0.01" step="0.01" required value="${i.price}"></label><label>Stock quantity<input name="stock" type="text" inputmode="numeric" pattern="0|[1-9][0-9]*" placeholder="Enter quantity" required value="${i.stock}"></label></div><label>Kitchen<select name="kitchenId">${state.kitchens.map(k => `<option value="${k.id}" ${k.id === i.kitchenId ? 'selected' : ''}>${esc(k.name)}</option>`).join('')}</select></label><label>Food photo<input id="item-photo" type="file" accept="image/jpeg,image/png,image/webp"></label><small class="field-help">JPG, PNG or WebP. Photos are resized for the menu.</small><button class="text-button" type="button" data-action="remove-photo">Remove photo</button></div><div class="preview-panel"><div class="eyebrow">STUDENT APP PREVIEW</div><div class="food-preview"><div class="preview-photo" id="preview-photo">${photoMarkup(i.image, i.name)}</div><div class="preview-info"><small id="preview-category"></small><strong id="preview-name"></strong><div class="preview-bottom"><b id="preview-price"></b><span id="preview-stock"></span></div></div></div></div></div><input type="hidden" name="image" value="${esc(i.image || '')}"><button class="primary full" type="submit">Save item</button></form>`);
+  const i = state.menu.find(x => x.id === id) || { name: '', category: '', description: '', price: '', stock: '', kitchenId: 1 };
+  openModal(id ? 'Edit menu item' : 'Add menu item', `<form id="item-form" data-id="${esc(id || '')}"><div class="editor-grid"><div class="editor-fields"><label>Item name<input name="name" required value="${esc(i.name)}"></label><label>Description<textarea name="description" maxlength="300" rows="3" placeholder="Short description for students and AI image generation">${esc(i.description || '')}</textarea></label><label>Category<select name="category" required>${categoryOptions(i.category)}</select></label><div class="form-row"><label>Price (₹)<input name="price" type="number" min="0.01" step="0.01" required value="${i.price}"></label><label>Stock quantity<input name="stock" type="text" inputmode="numeric" pattern="0|[1-9][0-9]*" placeholder="Enter quantity" required value="${i.stock}"></label></div><label>Kitchen<select name="kitchenId">${state.kitchens.map(k => `<option value="${k.id}" ${k.id === i.kitchenId ? 'selected' : ''}>${esc(k.name)}</option>`).join('')}</select></label><label>Food photo<input id="item-photo" type="file" accept="image/jpeg,image/png,image/webp"></label><button class="secondary ai-photo-button" type="button" data-action="generate-photo">Generate AI image</button><small class="field-help">Upload a JPG, PNG or WebP, or generate an image from the item name and description (needs internet).</small><button class="text-button" type="button" data-action="remove-photo">Remove photo</button></div><div class="preview-panel"><div class="eyebrow">STUDENT APP PREVIEW</div><div class="food-preview"><div class="preview-photo" id="preview-photo">${photoMarkup(i.image, i.name)}</div><div class="preview-info"><small id="preview-category"></small><strong id="preview-name"></strong><p class="preview-description" id="preview-description"></p><div class="preview-bottom"><b id="preview-price"></b><span id="preview-stock"></span></div></div></div></div></div><input type="hidden" name="image" value="${esc(i.image || '')}"><button class="primary full" type="submit">Save item</button></form>`);
   document.querySelector('.dialog').classList.add('item-dialog');
   const stock = document.querySelector('#item-form [name="stock"]');
   stock.dataset.previous = stock.value;
@@ -106,8 +136,20 @@ function updatePreview() {
   document.querySelector('#preview-photo').innerHTML = photoMarkup(data.get('image'), data.get('name'));
   document.querySelector('#preview-name').textContent = data.get('name') || 'Food item name';
   document.querySelector('#preview-category').textContent = data.get('category') || 'Category';
+  document.querySelector('#preview-description').textContent = data.get('description') || '';
   document.querySelector('#preview-price').textContent = data.get('price') ? money(data.get('price')) : '₹—';
   document.querySelector('#preview-stock').textContent = Number(data.get('stock')) > 0 ? 'Available' : 'Sold out';
+}
+async function compressImageDataUrl(src, max = 800) {
+  const img = new Image(); img.src = src; await img.decode();
+  const scale = Math.min(1, max / Math.max(img.width, img.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(img.width * scale)); canvas.height = Math.max(1, Math.round(img.height * scale));
+  canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+  let quality = 0.82, image = canvas.toDataURL('image/jpeg', quality);
+  while (image.length > 650000 && quality > 0.4) { quality = Math.max(0.35, quality - 0.12); image = canvas.toDataURL('image/jpeg', quality); }
+  if (image.length > 650000) throw new Error('This image is too large. Try a simpler image.');
+  return image;
 }
 async function loadPhoto(file, form) {
   if (!file) return;
@@ -115,19 +157,31 @@ async function loadPhoto(file, form) {
   if (file.size > 10 * 1024 * 1024) throw new Error('Choose a photo smaller than 10 MB.');
   const url = URL.createObjectURL(file);
   try {
-    const img = new Image(); img.src = url; await img.decode();
-    const scale = Math.min(1, 800 / Math.max(img.width, img.height));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(img.width * scale)); canvas.height = Math.max(1, Math.round(img.height * scale));
-    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-    const image = canvas.toDataURL('image/jpeg', 0.78);
-    if (image.length > 650000) throw new Error('This photo is too large. Try a simpler image.');
+    const image = await compressImageDataUrl(url);
     if (!form.isConnected) return;
     form.elements.image.value = image; updatePreview();
   } finally { URL.revokeObjectURL(url); }
 }
+async function generatePhoto(button) {
+  const form = document.querySelector('#item-form'); if (!form) return;
+  const name = String(form.elements.name.value || '').trim();
+  if (!name) { toast('Enter an item name first.'); form.elements.name.focus(); return; }
+  const description = String(form.elements.description.value || '').trim();
+  const category = String(form.elements.category.value || '').trim();
+  const original = button.textContent;
+  button.disabled = true; button.textContent = 'Generating…';
+  try {
+    const result = await request('menu/generate-image', 'POST', { name, description, category });
+    const image = await compressImageDataUrl(result.image);
+    if (!form.isConnected) return;
+    form.elements.image.value = image;
+    updatePreview();
+    toast('AI food image generated. Save the item to keep it.');
+  } catch (err) { toast(err.message); }
+  finally { if (button.isConnected) { button.disabled = false; button.textContent = original; } }
+}
 function newOrderModal() {
-  openModal('Create order', `<form id="order-form"><label>Student ID<input name="studentId" required autocomplete="off" placeholder="Scan card or enter ID"></label><div class="scan-actions"><button class="secondary" type="button" data-action="barcode-scan">Barcode reader</button><button class="secondary" type="button" data-action="nfc-scan">Read NFC</button></div><small class="field-help" id="scan-help">Focus the ID field and scan with a keyboard-mode reader, or type the ID.</small><div class="order-select"><b>Items</b>${state.menu.filter(i => i.stock > 0).map(i => `<label class="quantity-line"><span>${esc(i.name)} <small>${money(i.price)}</small></span><input aria-label="Quantity for ${esc(i.name)}" type="number" name="${esc(i.id)}" min="0" max="${i.stock}" step="1" value="0"></label>`).join('')}</div><button class="primary full" type="submit">Place order — send to kitchen</button></form>`);
+  openModal('Create order', `<form id="order-form"><label>Student ID<input name="studentId" required autocomplete="off" placeholder="Scan card or enter ID"></label><div class="scan-actions"><button class="secondary" type="button" data-action="barcode-scan">Barcode reader</button><button class="secondary" type="button" data-action="nfc-scan">Read NFC</button></div><small class="field-help" id="scan-help">Focus the ID field and scan with a keyboard-mode reader, or type the ID.</small><label>Order note (optional)<input name="note" maxlength="200" placeholder="e.g. less spicy, no onion"></label><div class="order-select"><b>Items</b>${state.menu.filter(i => i.stock > 0).map(i => `<label class="quantity-line"><span>${esc(i.name)} <small>${money(i.price)}</small></span><input aria-label="Quantity for ${esc(i.name)}" type="number" name="${esc(i.id)}" min="0" max="${i.stock}" step="1" value="0"></label>`).join('')}</div><button class="primary full" type="submit">Place order — send to kitchen</button></form>`);
 }
 async function startNfcScan() {
   const form = document.querySelector('#order-form');
@@ -284,7 +338,10 @@ async function loadLogo(file, form) {
 }
 function orderModal(id) {
   const o = state.orders.find(x => x.id === id); if (!o) return;
-  openModal(`Order #${o.number}`, `<div class="detail"><p>Student <b>${esc(o.studentId)}</b></p><p>Payment ${badge(o.payment)}</p>${o.transactionId ? `<p>Transaction ID <b>${esc(o.transactionId)}</b></p>` : ''}<p>Status ${badge(o.status)}</p><p>Estimated ready <b>${readyEstimate(o)}</b></p><ul>${o.items.map(i => `<li>${i.quantity} × ${esc(i.name)} <b>${money(i.price * i.quantity)}</b>${i.status ? ' ' + badge(i.status === 'Prepared' ? 'Ready' : i.status) : ''}</li>`).join('')}</ul><div class="total">Total <b>${money(o.total)}</b></div>${o.payment === 'Pending' ? `<p class="field-help">Kitchen tickets are already preparing — confirm payment when the student arrives.</p><button class="primary full" data-pay="${esc(o.id)}">Confirm cash received</button>` : `<button class="secondary full" data-receipt="${esc(o.id)}">${icon('print')} Print paid receipt</button>`}${o.status === 'Ready' && o.payment === 'Paid' ? `<button class="primary full" data-collect="${esc(o.id)}">Mark collected</button>` : ''}${(o.tickets || []).length ? `<button class="secondary full" data-nav="kitchens" data-action="close-nav">View kitchen tickets</button>` : ''}</div>`);
+  const payBlock = o.payment === 'Paid'
+    ? `<button class="secondary full" data-receipt="${esc(o.id)}">${icon('print')} Print paid receipt</button>`
+    : o.status === 'Closed' ? '' : `<p class="field-help">Kitchen tickets are already preparing — confirm payment when the student arrives.</p><button class="primary full" data-pay="${esc(o.id)}">Confirm cash received</button>`;
+  openModal(`Order #${o.number}`, `<div class="detail"><p>Student <b>${esc(o.studentId)}</b></p><p>Payment ${badge(o.payment)}</p>${o.transactionId ? `<p>Transaction ID <b>${esc(o.transactionId)}</b></p>` : ''}<p>Status ${badge(o.status)}</p>${o.pickupAt ? `<p>Pickup time <b>${time(o.pickupAt)}</b></p>` : ''}<p>Estimated ready <b>${readyEstimate(o)}</b></p>${o.note ? `<div class="order-note">Note: ${esc(o.note)}</div>` : ''}<ul>${o.items.map(i => `<li>${i.quantity} × ${esc(i.name)} <b>${money(i.price * i.quantity)}</b>${i.status ? ' ' + badge(i.status === 'Prepared' ? 'Ready' : i.status) : ''}</li>`).join('')}</ul><div class="total">Total <b>${money(o.total)}</b></div>${o.status === 'Closed' ? `<p class="field-help">Closed automatically at the end of the day${o.closedAt ? ' (' + dateTime(o.closedAt) + ')' : ''}. It stays in order history and billing records.</p>` : ''}${payBlock}${o.status === 'Ready' && o.payment === 'Paid' ? `<button class="primary full" data-collect="${esc(o.id)}">Mark collected</button>` : ''}${(o.tickets || []).length ? `<button class="secondary full" data-nav="kitchens" data-action="close-nav">View kitchen tickets</button>` : ''}</div>`);
 }
 async function printContent(content, report = false) {
   const root = document.querySelector('#print-root');
@@ -315,7 +372,7 @@ async function printTicket(id) {
     if (!itemQr) itemQr = `<img class="item-qr" src="/api/item-qr/${esc(order.id)}/${esc(item.id)}" alt="Dish ready QR">`;
     return `<li class="ticket-print-item"><div><b>${item.quantity} × ${esc(item.name)}</b><small class="ticket-item-hint">Staff: scan to mark ready</small></div><div class="ticket-item-qr">${itemQr}</div></li>`;
   }));
-  await printContent(`<p>${esc(dateTime(order.createdAt))}</p><h2>Order #${order.number}</h2><ul class="ticket-print-items">${itemRows.join('')}</ul><p class="ticket-qr-caption">Student pickup QR — scan after paying</p>${qr}`);
+  await printContent(`<p>${esc(dateTime(order.createdAt))}</p><h2>Order #${order.number}</h2>${order.pickupAt ? `<p>Pickup: ${esc(time(order.pickupAt))}</p>` : ''}${order.note ? `<p class="ticket-note-print">Note: ${esc(order.note)}</p>` : ''}<ul class="ticket-print-items">${itemRows.join('')}</ul><p class="ticket-qr-caption">Student pickup QR — scan after paying</p>${qr}`);
 }
 document.addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b) return;
@@ -344,6 +401,7 @@ document.addEventListener('click', async e => {
       const form = document.querySelector('#item-form');
       if (form) { form.elements.image.value = ''; form.querySelector('#item-photo').value = ''; updatePreview(); }
     }
+    if (b.dataset.action === 'generate-photo') await generatePhoto(b);
     if (b.dataset.edit) itemModal(b.dataset.edit);
     if (b.dataset.delete) deleteItemModal(b.dataset.delete);
     if (b.dataset.confirmDelete) { await request(`menu/${b.dataset.confirmDelete}`, 'DELETE'); closeModal(); await refresh(); toast('Item removed from the menu.'); }
@@ -383,7 +441,7 @@ document.addEventListener('submit', async e => {
   try {
     const data = Object.fromEntries(new FormData(form));
     if (form.id === 'item-form') { const id = form.dataset.id; await request('menu' + (id ? '/' + id : ''), id ? 'PUT' : 'POST', data); closeModal(); await refresh(); toast('Menu item saved.'); }
-    else { const items = state.menu.map(i => ({ id: i.id, quantity: Number(data[i.id] || 0) })).filter(i => i.quantity > 0); if (!items.length) return toast('Select at least one item.'); const order = await request('orders', 'POST', { studentId: data.studentId, items }); await refresh(); orderModal(order.id); toast('Order created.'); }
+    else { const items = state.menu.map(i => ({ id: i.id, quantity: Number(data[i.id] || 0) })).filter(i => i.quantity > 0); if (!items.length) return toast('Select at least one item.'); const order = await request('orders', 'POST', { studentId: data.studentId, items, note: data.note }); await refresh(); orderModal(order.id); toast('Order created.'); }
   } catch (err) { toast(err.message); }
 });
 document.addEventListener('change', async e => {
