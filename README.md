@@ -12,8 +12,8 @@ Everything runs on one computer and stores data in local JSON files. There is no
 **Dashboard**
 
 - Menu and stock management, including item photos and kitchen assignment
-- Cash billing counter, paid receipts, and receipts with a pickup QR code
-- Separate kitchen tickets, with each dish on a ticket able to be marked ready individually; an order becomes ready once every item is prepared, and each prepared item can be collected on its own from the student app; printing a kitchen ticket outputs date/time, the order number and items, then its QR code at the end
+- Cash billing counter and paid receipts
+- Separate kitchen tickets, with each dish on a ticket able to be marked ready individually; an order becomes ready once every item is prepared, and each prepared item can be collected on its own from the student app; printing a kitchen ticket outputs date/time, the order number and items, then the pickup QR code at the end (billing receipts print without a QR)
 - Payment reports
 - Theme selection, including seasonal packs and custom packs, with independent dashboard display mode
 - Display mode options: light and dark
@@ -81,8 +81,8 @@ Try `STU1024`, `STU1081`, `STU1036`, or `STU1102`. The app checks the ID against
 2. Open **Billing counter** and create an order using a sample student ID.
 3. Confirm cash received. Stock decreases and one ticket is created per relevant kitchen.
 4. Print the paid receipt from the order view, or print a kitchen ticket from **Kitchen tickets**.
-5. Mark each item on a ticket ready (or mark all ready). The student is notified as soon as each item is ready and can scan the receipt QR to collect that item; when all items are prepared, the order becomes ready for collection.
-6. In the student app, open the pickup scanner and scan the receipt QR to mark each ready item picked up.
+5. Mark each item on a ticket ready (or mark all ready). The student is notified as soon as each item is ready and can scan the pickup QR on the kitchen ticket to collect that item; when all items are prepared, the order becomes ready for collection.
+6. In the student app, open the pickup scanner and scan the pickup QR printed on the kitchen ticket to mark each ready item picked up.
 7. In **Settings**, choose a theme and seasonal packs; the dashboard and student app update independently of each other's display mode.
 
 Printing uses the browser print dialog. Automatic printer routing is not implemented.
@@ -93,7 +93,7 @@ Printing uses the browser print dialog. Automatic printer routing is not impleme
 npm test
 ```
 
-The test uses a temporary data directory and verifies settings, preferences, orders, estimates, spending history, QR receipts, and menu validation.
+The test uses a temporary data directory and verifies settings, preferences, orders, estimates, spending history, pickup QR codes, and menu validation.
 
 Type-check the mobile app:
 
@@ -112,7 +112,7 @@ This is a single-computer prototype. It intentionally does not include:
 - Automatic printer routing or kitchen printer integration
 - Push notifications
 
-The pickup QR flow (receipt QR plus phone scanner) is implemented.
+The pickup QR flow (QR printed on kitchen tickets plus phone scanner) is implemented.
 
 ## Layout
 

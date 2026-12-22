@@ -9,7 +9,7 @@
 .editor-fields,.editor-fields label,.form-row label{min-width:0}.editor-fields input,.editor-fields select{width:100%;min-width:0}.editor-fields .form-row{grid-template-columns:repeat(2,minmax(0,1fr))}.editor-fields .text-button{justify-self:start}.preview-panel{min-width:0}
 .scan-actions{display:flex;gap:8px;flex-wrap:wrap}.scan-actions .secondary{flex:1}
 .row-actions{display:flex;align-items:center;gap:10px}.delete-button{color:#a3332b}.danger{border:0;background:#a3332b;color:white;border-radius:9px;padding:10px 15px;font-weight:650}
-.receipt-qr{display:block;width:35mm;height:35mm;margin:8px auto;overflow:visible}.ticket-qr{display:block;width:50mm;height:50mm;margin:10px auto 0;overflow:visible}
+.ticket-qr{display:block;width:50mm;height:50mm;margin:10px auto 0;overflow:visible}
 
 @media print {
   .print-report { font: 11pt Arial, sans-serif; color: #000; width: 100%; }

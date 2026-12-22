@@ -289,9 +289,6 @@ function qrSvg(payload) {
 function receiptQr(order) {
   return qrSvg('canteen-pickup:' + order.id);
 }
-function ticketQr(ticket) {
-  return qrSvg('canteen-ticket:' + ticket.id);
-}
 http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
@@ -305,7 +302,7 @@ http.createServer(async (req, res) => {
       const order = db.orders.find(o => (o.tickets || []).some(t => t.id === ticketId));
       const ticket = order?.tickets.find(t => t.id === ticketId);
       if (!ticket) fail('Kitchen ticket not found', 404);
-      res.writeHead(200, { 'Content-Type': 'image/svg+xml' }); res.end(ticketQr(ticket)); return;
+      res.writeHead(200, { 'Content-Type': 'image/svg+xml' }); res.end(receiptQr(order)); return;
     }
     if (url.pathname.startsWith('/api/')) {
       const result = await api(req, url); res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
