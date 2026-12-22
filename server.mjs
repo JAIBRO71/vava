@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { readFile, writeFile, mkdir, rename } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { toQR } from 'toqr';
@@ -22,6 +22,27 @@ function settingsView() {
   return { ...defaultSettings, ...s, mode: dashboardMode, dashboardMode };
 }
 const themes = ['forest', 'ocean', 'plum', 'terracotta', 'mono', 'spring', 'summer', 'autumn', 'winter'];
+function hashPin(pin, salt = randomBytes(16).toString('hex')) {
+  return { pinSalt: salt, pinHash: scryptSync(String(pin), salt, 32).toString('hex') };
+}
+function verifyPin(staff, pin) {
+  if (!staff?.pinHash || !staff?.pinSalt) return false;
+  const actual = scryptSync(String(pin), staff.pinSalt, 32);
+  const expected = Buffer.from(staff.pinHash, 'hex');
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+function seedStaff() {
+  const now = new Date().toISOString();
+  return [
+    ['Priya Nair', 'STF101', 1, '1111'],
+    ['Rahul Verma', 'STF102', 2, '2222'],
+    ['Anita Das', 'STF103', 3, '3333'],
+    ['Vikram Singh', 'STF104', 4, '4444']
+  ].map(([name, staffId, kitchenId, pin]) => ({ id: randomUUID(), name, staffId, kitchenId, active: true, createdAt: now, ...hashPin(pin) }));
+}
+function staffPublic(staff) {
+  return { id: staff.id, name: staff.name, staffId: staff.staffId, kitchenId: staff.kitchenId, active: staff.active !== false, createdAt: staff.createdAt };
+}
 function seed() {
   const menu = [
     ['Masala Dosa', 45, 45, 1, 'Breakfast'], ['Idli Plate', 30, 60, 1, 'Breakfast'],
@@ -42,7 +63,7 @@ function seed() {
     const items = lines.map(([index, quantity]) => ({ ...menu[index], quantity, status: itemStatus }));
     return { id: randomUUID(), number, studentId, items, total: items.reduce((a, i) => a + i.price * i.quantity, 0), payment, status, createdAt: new Date(now - minutes * 60000).toISOString(), tickets: makeTickets(items, status) };
   });
-  return { menu, orders, nextNumber: 1049 };
+  return { menu, orders, nextNumber: 1049, staff: seedStaff(), staffSessions: {} };
 }
 function makeTickets(items, status = 'New') {
   const ticketStatus = status === 'Collected' ? 'Collected' : status === 'Ready' ? 'Prepared' : status === 'Preparing' ? 'Preparing' : 'New';
@@ -69,9 +90,61 @@ function syncOrderStatus(order) {
   }
   return order.status;
 }
+function staffStats(staffId) {
+  const todayKey = localDay(new Date());
+  const entries = [];
+  for (const order of db.orders || []) {
+    for (const item of order.items || []) {
+      if (item.preparedBy !== staffId || !item.preparedAt) continue;
+      entries.push({ orderId: order.id, orderNumber: order.number, itemId: item.id, itemName: item.name, quantity: Number(item.quantity) || 0, preparedAt: item.preparedAt, kitchenId: item.kitchenId });
+    }
+  }
+  const summarize = list => ({ orders: new Set(list.map(e => e.orderId)).size, dishes: list.length, quantity: list.reduce((n, e) => n + e.quantity, 0) });
+  const todayEntries = entries.filter(e => localDay(e.preparedAt) === todayKey).sort((a, b) => new Date(b.preparedAt) - new Date(a.preparedAt));
+  return { today: { ...summarize(todayEntries), recent: todayEntries.slice(0, 20) }, allTime: summarize(entries) };
+}
+function staffView() {
+  return (db.staff || []).map(s => ({ ...staffPublic(s), stats: staffStats(s.id) }));
+}
+function minuteOfDay(date) {
+  return date.getHours() * 60 + date.getMinutes();
+}
+function circularMinuteDistance(a, b) {
+  const diff = Math.abs(a - b);
+  return Math.min(diff, 1440 - diff);
+}
+function historicalPrepMinutes(kitchenId, now) {
+  const nowMs = now.getTime();
+  const cutoff = nowMs - 30 * 24 * 60 * 60 * 1000;
+  const nowMinute = minuteOfDay(now);
+  const similar = [], recent = [];
+  for (const order of db.orders || []) {
+    const created = Date.parse(order.createdAt);
+    if (!Number.isFinite(created) || created < cutoff || created > nowMs) continue;
+    for (const ticket of order.tickets || []) {
+      if (ticket.kitchenId !== kitchenId) continue;
+      const ids = new Set((ticket.items || []).map(i => i.id));
+      const ticketItems = (order.items || []).filter(i => ids.has(i.id));
+      if (!ticketItems.length) continue;
+      const times = ticketItems.map(i => Date.parse(i.preparedAt || ''));
+      if (times.some(t => !Number.isFinite(t))) continue;
+      const duration = (Math.max(...times) - created) / 60000;
+      if (!Number.isFinite(duration) || duration <= 0 || duration > 240) continue;
+      recent.push(duration);
+      if (circularMinuteDistance(minuteOfDay(new Date(created)), nowMinute) <= 60) similar.push(duration);
+    }
+  }
+  const average = list => Math.round((list.reduce((sum, n) => sum + n, 0) / list.length) * 10) / 10;
+  if (similar.length) return Math.max(1, Math.round(average(similar)));
+  if (recent.length) return Math.max(1, Math.round(average(recent)));
+  return null;
+}
 function estimateMinutes(items) {
   const kitchenIds = [...new Set(items.map(i => i.kitchenId))];
-  return Math.max(5, ...kitchenIds.map(id => {
+  const now = new Date();
+  return Math.max(1, ...kitchenIds.map(id => {
+    const historical = historicalPrepMinutes(id, now);
+    if (historical) return historical;
     const queued = db.orders.flatMap(o => o.tickets || []).filter(t => t.kitchenId === id && t.status !== 'Prepared' && t.status !== 'Collected')
       .reduce((sum, t) => sum + t.items.reduce((n, i) => n + i.quantity, 0), 0);
     const quantity = items.filter(i => i.kitchenId === id).reduce((n, i) => n + i.quantity, 0);
@@ -101,6 +174,21 @@ function save() {
   saving = saving.then(async () => { await writeFile(dbFile + '.tmp', snapshot); await rename(dbFile + '.tmp', dbFile); });
   return saving;
 }
+if (!Array.isArray(db.staff)) { db.staff = seedStaff(); await save(); }
+if (!db.staffSessions || typeof db.staffSessions !== 'object' || Array.isArray(db.staffSessions)) { db.staffSessions = {}; await save(); }
+function bearerToken(req) {
+  const header = String(req.headers.authorization || '');
+  return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+}
+function currentStaff(req) {
+  const token = bearerToken(req);
+  if (!token) return null;
+  const session = db.staffSessions?.[token];
+  if (!session) return null;
+  const staff = (db.staff || []).find(s => s.id === session.staffId && s.active !== false);
+  return staff ? { staff, token } : null;
+}
+function kitchenNameById(id) { return kitchens.find(k => k.id === id)?.name || 'another kitchen'; }
 function fail(message, status = 400) { throw Object.assign(new Error(message), { status }); }
 function localDay(value) {
   const d = new Date(value);
@@ -141,6 +229,66 @@ async function api(req, url) {
     const student = testStudents.find(s => s.id === String(data.studentId || '').trim().toUpperCase());
     if (!student) fail('Student ID was not found in the test directory.', 404);
     return student;
+  }
+  if (parts[1] === 'staff' && parts[2] === 'login' && req.method === 'POST') {
+    const data = await body(req);
+    const staffId = String(data.staffId || '').trim().toUpperCase();
+    const pin = String(data.pin || '').trim();
+    const staff = (db.staff || []).find(s => s.staffId === staffId);
+    if (!staff || !/^\d{4,6}$/.test(pin) || !verifyPin(staff, pin)) fail('Invalid Staff ID or PIN.', 401);
+    if (staff.active === false) fail('This staff account is deactivated. Ask the canteen manager.', 403);
+    const token = randomUUID();
+    db.staffSessions[token] = { staffId: staff.id, createdAt: new Date().toISOString() };
+    await save();
+    return { token, staff: staffPublic(staff), stats: staffStats(staff.id) };
+  }
+  if (parts[1] === 'staff' && parts[2] === 'me' && req.method === 'GET') {
+    const auth = currentStaff(req);
+    if (!auth) fail('Staff session ended. Sign in again.', 401);
+    return { staff: staffPublic(auth.staff), stats: staffStats(auth.staff.id) };
+  }
+  if (parts[1] === 'staff' && parts[2] === 'logout' && req.method === 'POST') {
+    const token = bearerToken(req);
+    if (token && db.staffSessions?.[token]) { delete db.staffSessions[token]; await save(); }
+    return { ok: true };
+  }
+  if (req.method === 'GET' && parts[1] === 'staff' && !parts[2]) return staffView();
+  if (req.method === 'POST' && parts[1] === 'staff' && !parts[2]) {
+    const data = await body(req);
+    const name = String(data.name || '').trim();
+    const staffId = String(data.staffId || '').trim().toUpperCase();
+    const kitchenId = Number(data.kitchenId);
+    const pin = String(data.pin || '').trim();
+    if (name.length < 2 || name.length > 60) fail('Enter the staff member name.');
+    if (!/^[A-Z0-9-]{3,20}$/.test(staffId)) fail('Staff ID must be 3-20 letters, numbers or dashes.');
+    if ((db.staff || []).some(s => s.staffId === staffId)) fail('That Staff ID already exists.');
+    if (!kitchens.some(k => k.id === kitchenId)) fail('Choose a valid kitchen.');
+    if (!/^\d{4,6}$/.test(pin)) fail('PIN must be 4 to 6 digits.');
+    const staff = { id: randomUUID(), name, staffId, kitchenId, active: true, createdAt: new Date().toISOString(), ...hashPin(pin) };
+    if (!db.staff) db.staff = [];
+    db.staff.push(staff); await save();
+    return { ...staffPublic(staff), stats: staffStats(staff.id) };
+  }
+  if (req.method === 'PUT' && parts[1] === 'staff' && parts[2] && !parts[3]) {
+    const data = await body(req);
+    const staff = (db.staff || []).find(s => s.id === parts[2]); if (!staff) fail('Staff account not found', 404);
+    const name = data.name === undefined ? staff.name : String(data.name || '').trim();
+    const staffId = data.staffId === undefined ? staff.staffId : String(data.staffId || '').trim().toUpperCase();
+    const kitchenId = data.kitchenId === undefined ? staff.kitchenId : Number(data.kitchenId);
+    const active = data.active === undefined ? staff.active !== false : Boolean(data.active);
+    const pin = data.pin === undefined || data.pin === null ? '' : String(data.pin).trim();
+    if (name.length < 2 || name.length > 60) fail('Enter the staff member name.');
+    if (!/^[A-Z0-9-]{3,20}$/.test(staffId)) fail('Staff ID must be 3-20 letters, numbers or dashes.');
+    if ((db.staff || []).some(s => s.id !== staff.id && s.staffId === staffId)) fail('That Staff ID already exists.');
+    if (!kitchens.some(k => k.id === kitchenId)) fail('Choose a valid kitchen.');
+    if (pin && !/^\d{4,6}$/.test(pin)) fail('PIN must be 4 to 6 digits.');
+    staff.name = name; staff.staffId = staffId; staff.kitchenId = kitchenId; staff.active = active;
+    if (pin) Object.assign(staff, hashPin(pin));
+    if (!active || pin) {
+      for (const [token, session] of Object.entries(db.staffSessions || {})) if (session.staffId === staff.id) delete db.staffSessions[token];
+    }
+    await save();
+    return { ...staffPublic(staff), stats: staffStats(staff.id) };
   }
   if (parts[1] === 'students' && parts[2] && parts[3] === 'preferences') {
     const studentId = String(parts[2]).trim().toUpperCase().slice(0, 40);
@@ -204,7 +352,10 @@ async function api(req, url) {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     return order;
   }
-  if (req.method === 'GET' && parts[1] === 'state') return { ...db, settings: settingsView(), menu: db.menu.filter(i => !i.archived), kitchens };
+  if (req.method === 'GET' && parts[1] === 'state') {
+    const { staff, staffSessions, ...rest } = db;
+    return { ...rest, staff: staffView(), settings: settingsView(), menu: db.menu.filter(i => !i.archived), kitchens };
+  }
   if (parts[1] === 'menu' && req.method === 'POST' && !parts[2]) {
     const item = { id: randomUUID(), ...menuFields(await body(req)) }; db.menu.push(item); await save(); return item;
   }
@@ -247,7 +398,14 @@ async function api(req, url) {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     const item = (order.items || []).find(i => i.id === parts[4]); if (!item) fail('Order item not found', 404);
     if (item.status === 'Collected') fail('This item has already been collected.');
-    item.status = 'Prepared'; item.preparedAt = item.preparedAt || new Date().toISOString();
+    const token = bearerToken(req);
+    const auth = token ? currentStaff(req) : null;
+    if (token && !auth) fail('Staff session ended. Sign in again.', 401);
+    if (auth && auth.staff.kitchenId !== item.kitchenId) fail(`This dish belongs to ${kitchenNameById(item.kitchenId)}. You are assigned to ${kitchenNameById(auth.staff.kitchenId)}.`, 403);
+    if (item.status !== 'Prepared') {
+      item.status = 'Prepared'; item.preparedAt = new Date().toISOString();
+      if (auth) { item.preparedBy = auth.staff.id; item.preparedByStaffCode = auth.staff.staffId; item.preparedByName = auth.staff.name; }
+    }
     syncOrderStatus(order); await save(); return order;
   }
   if (parts[1] === 'orders' && parts[3] === 'items' && parts[5] === 'collect' && req.method === 'POST') {

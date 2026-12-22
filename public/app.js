@@ -37,7 +37,7 @@ async function refresh() {
 }
 function toast(message) { const el = document.querySelector('#toast'); el.textContent = message; el.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 3000); }
 const kitchenName = id => state.kitchens.find(k => k.id === Number(id))?.name || 'Kitchen';
-function badge(label) { const cls = { Paid: 'green', Ready: 'green', Prepared: 'green', Collected: 'muted', Preparing: 'amber', New: 'blue', Pending: 'amber', 'Awaiting payment': 'amber' }[label] || 'muted'; return `<span class="badge ${cls}"><i></i>${esc(label)}</span>`; }
+function badge(label) { const cls = { Paid: 'green', Ready: 'green', Prepared: 'green', Active: 'green', Collected: 'muted', Inactive: 'muted', Preparing: 'amber', New: 'blue', Pending: 'amber', 'Awaiting payment': 'amber' }[label] || 'muted'; return `<span class="badge ${cls}"><i></i>${esc(label)}</span>`; }
 function shell(content) {
   return `<div class="layout"><aside class="sidebar"><div class="brand"><div class="brand-mark">${state.settings.logo ? `<img src="${esc(state.settings.logo)}" alt="">` : icon('kitchen')}</div><div><strong>${esc(state.settings.name)}</strong><small>Operations console</small></div></div><div class="nav-label">WORKSPACE</div><nav>${nav.map(([id, title, glyph]) => `<button class="nav-item ${page === id ? 'active' : ''}" data-nav="${id}">${icon(glyph)}<span>${title}</span></button>`).join('')}</nav><div class="sidebar-bottom"><div class="location-mark">CC</div><div><strong>Canteen workspace</strong><small>Local demo</small></div></div></aside><main><header class="topbar"><div class="breadcrumb">Workspace <span>/</span> <b>${nav.find(n => n[0] === page)[1]}</b></div><div class="top-right"><span class="live"><i></i> Local system</span><div class="avatar">CC</div></div></header><div class="content">${content}</div></main></div>`;
 }
@@ -59,10 +59,12 @@ function overview() {
     ['Paid sales', money(paid.reduce((s, o) => s + o.total, 0)), 'wallet', 'Confirmed payments', 'sand'],
     ['Awaiting pickup', orders.filter(o => o.status === 'Ready').length, 'check', 'Ready for students', 'mint']
   ];
+  const staff = state.staff || [];
   return heading('Operations overview', `A live view of your canteen’s daily activity.`, `<button class="primary" data-action="new-order">${icon('plus')} New order</button>`) +
     `<div class="date-line">${icon('clock')} ${dateLabel()}</div><div class="metrics">${metrics.map(([label, value, glyph, desc, color]) => `<article class="metric"><div class="metric-top"><span>${label}</span><div class="metric-icon ${color}">${icon(glyph)}</div></div><strong>${value}</strong><small>${desc}</small></article>`).join('')}</div>` +
     `<section class="panel"><div class="panel-heading"><div><div class="eyebrow">ORDER ACTIVITY</div><h2>Recent orders</h2></div><button class="secondary" data-nav="billing">View billing ${icon('arrow')}</button></div>${orderRows(state.orders.slice(0, 6))}</section>` +
-    `<section class="kitchen-section"><div class="section-title"><div><div class="eyebrow">PREPARATION</div><h2>Kitchen overview</h2></div><button class="text-button" data-nav="kitchens">View tickets ${icon('arrow')}</button></div><div class="kitchen-grid">${state.kitchens.map(k => { const tickets = orders.flatMap(o => o.tickets || []).filter(t => t.kitchenId === k.id && t.status !== 'Prepared' && t.status !== 'Collected'); return `<article class="kitchen-card"><div class="kitchen-code">${k.short}</div><strong>${esc(k.name)}</strong><small>${tickets.length} open ${tickets.length === 1 ? 'ticket' : 'tickets'} today</small></article>`; }).join('')}</div></section>`;
+    `<section class="kitchen-section"><div class="section-title"><div><div class="eyebrow">PREPARATION</div><h2>Kitchen overview</h2></div><button class="text-button" data-nav="kitchens">View tickets ${icon('arrow')}</button></div><div class="kitchen-grid">${state.kitchens.map(k => { const tickets = orders.flatMap(o => o.tickets || []).filter(t => t.kitchenId === k.id && t.status !== 'Prepared' && t.status !== 'Collected'); return `<article class="kitchen-card"><div class="kitchen-code">${k.short}</div><strong>${esc(k.name)}</strong><small>${tickets.length} open ${tickets.length === 1 ? 'ticket' : 'tickets'} today</small></article>`; }).join('')}</div></section>` +
+    `<section class="panel staff-section"><div class="panel-heading"><div><div class="eyebrow">KITCHEN STAFF</div><h2>Staff work today</h2></div><span class="field-help">Billing today: ${paid.length} paid · ${orders.length} ${orders.length === 1 ? 'order' : 'orders'} placed</span></div><div class="table-wrap"><table><thead><tr><th>Staff</th><th>Kitchen</th><th>Orders worked</th><th>Dishes ready</th><th>Quantity</th><th>All time</th></tr></thead><tbody>${staff.length ? staff.map(s => { const t = s.stats?.today || { orders: 0, dishes: 0, quantity: 0 }; const a = s.stats?.allTime || { orders: 0, dishes: 0, quantity: 0 }; return `<tr><td><b>${esc(s.name)}</b>${s.active ? '' : ' <span class="badge muted"><i></i>Inactive</span>'}</td><td>${esc(kitchenName(s.kitchenId))}</td><td><b>${t.orders}</b></td><td>${t.dishes}</td><td>${t.quantity}</td><td>${a.orders} orders · ${a.dishes} dishes</td></tr>`; }).join('') : '<tr><td colspan="6"><div class="empty">No staff accounts yet.</div></td></tr>'}</tbody></table></div></section>`;
 }
 function menuPage() {
   const items = state.menu.filter(i => (filter === 'All' || i.kitchenId === Number(filter)) && `${i.name} ${i.category}`.toLowerCase().includes(query.toLowerCase()));
@@ -227,8 +229,22 @@ function readableOn(hex) {
 function settingsPage() {
   const s = state.settings;
   const packs = s.packs || [];
-  return heading('Settings', 'Customize branding, seasonal themes, and the dashboard display mode.') +
-    `<section class="panel settings-panel"><form id="settings-form"><label>Canteen name<input name="name" maxlength="60" required value="${esc(s.name)}"></label><label>Dashboard display mode<select name="dashboardMode"><option value="light" ${(s.dashboardMode || s.mode) !== 'dark' ? 'selected' : ''}>Light</option><option value="dark" ${(s.dashboardMode || s.mode) === 'dark' ? 'selected' : ''}>Dark</option></select></label><label>Theme pack<select name="theme">${[...Object.entries(palettes).map(([id,p]) => ({ id, name: p.label })), ...packs].map(p => `<option value="${esc(p.id)}" ${p.id === s.theme ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label><label>Logo image<input id="settings-logo" type="file" accept="image/png,image/jpeg,image/webp"></label><small class="field-help">PNG, JPG or WebP. A square image works best.</small><input type="hidden" name="logo" value="${esc(s.logo)}"><div class="settings-preview"><div class="brand-mark" id="settings-mark"></div><strong id="settings-name"></strong></div><button type="button" class="text-button" data-action="remove-logo">Remove logo</button><div class="pack-editor"><h3>Custom seasonal packs</h3><div id="pack-list">${packs.map(packRow).join('')}</div><button type="button" class="secondary" data-action="add-pack">Add theme pack</button></div><button class="primary" type="submit">Save settings</button></form></section>`;
+  const staff = state.staff || [];
+  return heading('Settings', 'Customize branding, seasonal themes, staff accounts, and the dashboard display mode.') +
+    `<section class="panel settings-panel"><form id="settings-form"><label>Canteen name<input name="name" maxlength="60" required value="${esc(s.name)}"></label><label>Dashboard display mode<select name="dashboardMode"><option value="light" ${(s.dashboardMode || s.mode) !== 'dark' ? 'selected' : ''}>Light</option><option value="dark" ${(s.dashboardMode || s.mode) === 'dark' ? 'selected' : ''}>Dark</option></select></label><label>Theme pack<select name="theme">${[...Object.entries(palettes).map(([id,p]) => ({ id, name: p.label })), ...packs].map(p => `<option value="${esc(p.id)}" ${p.id === s.theme ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label><label>Logo image<input id="settings-logo" type="file" accept="image/png,image/jpeg,image/webp"></label><small class="field-help">PNG, JPG or WebP. A square image works best.</small><input type="hidden" name="logo" value="${esc(s.logo)}"><div class="settings-preview"><div class="brand-mark" id="settings-mark"></div><strong id="settings-name"></strong></div><button type="button" class="text-button" data-action="remove-logo">Remove logo</button><div class="pack-editor"><h3>Custom seasonal packs</h3><div id="pack-list">${packs.map(packRow).join('')}</div><button type="button" class="secondary" data-action="add-pack">Add theme pack</button></div><button class="primary" type="submit">Save settings</button></form></section>` +
+    `<section class="panel staff-panel"><div class="panel-heading"><div><div class="eyebrow">KITCHEN STAFF</div><h2>Staff accounts</h2></div><button class="primary" data-action="new-staff">${icon('plus')} Add staff</button></div><p class="field-help staff-help">Staff sign in to the separate staff app with their Staff ID and PIN, and can only mark ready dishes assigned to their kitchen. Each scan is recorded as work for that account.</p><div class="table-wrap"><table><thead><tr><th>Staff</th><th>Staff ID</th><th>Kitchen</th><th>Status</th><th>Today</th><th>All time</th><th></th></tr></thead><tbody>${staff.length ? staff.map(st => { const t = st.stats?.today || { orders: 0, dishes: 0, quantity: 0 }; const a = st.stats?.allTime || { orders: 0, dishes: 0, quantity: 0 }; return `<tr><td><b>${esc(st.name)}</b></td><td>${esc(st.staffId)}</td><td>${esc(kitchenName(st.kitchenId))}</td><td>${badge(st.active ? 'Active' : 'Inactive')}</td><td>${t.orders} orders · ${t.dishes} dishes</td><td>${a.orders} orders · ${a.dishes} dishes</td><td><button class="text-button" data-edit-staff="${esc(st.id)}">${icon('edit')} Edit</button></td></tr>`; }).join('') : '<tr><td colspan="7"><div class="empty">No staff accounts yet.</div></td></tr>'}</tbody></table></div></section>`;
+}
+function staffModal(id) {
+  const staff = state.staff?.find(s => s.id === id);
+  const value = { name: '', staffId: '', kitchenId: state.kitchens[0]?.id || 1, active: true, ...(staff || {}) };
+  openModal(staff ? 'Edit staff account' : 'Add staff account', `<form id="staff-form" data-id="${esc(staff?.id || '')}">
+    <label>Full name<input name="name" maxlength="60" required value="${esc(value.name)}" placeholder="e.g. Priya Nair"></label>
+    <label>Staff ID<input name="staffId" maxlength="20" required value="${esc(value.staffId)}" placeholder="e.g. STF105" autocapitalize="characters" autocomplete="off"></label>
+    <div class="form-row"><label>Assigned kitchen<select name="kitchenId">${state.kitchens.map(k => `<option value="${k.id}" ${k.id === Number(value.kitchenId) ? 'selected' : ''}>${esc(k.name)}</option>`).join('')}</select></label>${staff ? `<label>Account status<select name="active"><option value="true" ${value.active ? 'selected' : ''}>Active</option><option value="false" ${!value.active ? 'selected' : ''}>Inactive</option></select></label>` : ''}</div>
+    <label>${staff ? 'New PIN (optional)' : 'PIN'}<input name="pin" type="text" inputmode="numeric" pattern="[0-9]{4,6}" maxlength="6" ${staff ? '' : 'required'} placeholder="${staff ? 'Leave blank to keep current PIN' : '4 to 6 digits'}" autocomplete="off"></label>
+    <small class="field-help">${staff ? 'Enter a new 4-6 digit PIN to reset it. Changing the PIN or deactivating signs this staff member out everywhere.' : 'The staff member uses this Staff ID and PIN to sign in to the staff app. PIN must be 4-6 digits.'}</small>
+    <button class="primary full" type="submit">${staff ? 'Save staff account' : 'Add staff account'}</button>
+  </form>`);
 }
 function packRow(p) {
   return `<div class="pack-row" data-pack-id="${esc(p.id)}"><label>Pack name<input data-pack-name maxlength="40" required value="${esc(p.name)}"></label><label>Primary<input data-pack-primary type="color" value="${esc(p.primary)}"></label><label>Accent<input data-pack-accent type="color" value="${esc(p.accent)}"></label><button class="text-button" type="button" data-action="remove-pack">Remove</button></div>`;
@@ -315,6 +331,8 @@ document.addEventListener('click', async e => {
       updatePackOptions(); previewSettings();
     }
     if (b.dataset.action === 'remove-pack') { b.closest('.pack-row').remove(); updatePackOptions(); previewSettings(); }
+    if (b.dataset.action === 'new-staff') staffModal();
+    if (b.dataset.editStaff) staffModal(b.dataset.editStaff);
     if (b.dataset.action === 'new-order') newOrderModal();
     if (b.dataset.action === 'payment-report') paymentReportModal();
     if (b.dataset.action === 'barcode-scan') {
@@ -345,6 +363,20 @@ document.addEventListener('submit', async e => {
     e.preventDefault();
     const data = new FormData(form);
     exportPaymentReport(String(data.get('from')), String(data.get('to')), e.submitter?.value || 'csv');
+    return;
+  }
+  if (form.id === 'staff-form') {
+    e.preventDefault();
+    try {
+      const data = Object.fromEntries(new FormData(form));
+      const id = form.dataset.id;
+      const payload = { name: String(data.name || '').trim(), staffId: String(data.staffId || '').trim(), kitchenId: Number(data.kitchenId), active: id ? data.active === 'true' : true };
+      const pin = String(data.pin || '').trim();
+      if (pin) payload.pin = pin;
+      await request('staff' + (id ? '/' + id : ''), id ? 'PUT' : 'POST', payload);
+      closeModal(); await refresh();
+      toast(id ? 'Staff account updated.' : 'Staff account added.');
+    } catch (err) { toast(err.message); }
     return;
   }
   if (!['item-form','order-form'].includes(form.id)) return; e.preventDefault();

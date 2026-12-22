@@ -14,6 +14,7 @@ Project root: `D:\fsd project` (Windows PowerShell). The whole project is **offl
 | `server.mjs` | Node HTTP API + JSON store (`<dataDir>/canteen.json`) |
 | `public/app.js`, `public/index.html`, `public/styles.css` | Dashboard UI served at `/` |
 | `mobile/App.tsx` | Entire Expo student app (single big file, ~800 lines) |
+| `staff-app/App.tsx` | Separate Expo staff app: Staff ID + PIN login, kitchen-scoped dish QR scanner, personal work counts |
 | `tests/operations.test.mjs` | Integration test (spawns server with temp data dir) |
 | `fixtures/students.json` | Demo IDs: `STU1024`, `STU1081`, `STU1036`, `STU1102` |
 | `data/phone-demo/` | Active demo data dir (gitignored) |
@@ -44,11 +45,23 @@ npx expo start --lan        # restart with -c after adding native packages
 - If the phone can open `http://<PC-IP>:3001/api/settings` in Chrome but the app can't connect, restart Expo with `-c` so `.env.local` is reloaded.
 - Native package changes (e.g. `@react-native-async-storage/async-storage`, `expo-notifications`) require restarting Metro (`npx expo start -c --lan`) and reloading the app; Fast Refresh is not enough.
 
+## Start the staff app (Expo Go)
+
+```powershell
+Set-Location "D:\fsd project\staff-app"
+npm start                   # expo start --port 8082
+```
+
+- Expo Go: open `exp://<PC-LAN-IP>:8082` (or scan the terminal QR). Runs alongside the student app on 8081.
+- `staff-app/.env.local` (gitignored) can override the backend URL with `EXPO_PUBLIC_API_URL=http://<PC-LAN-IP>:3001`; by default the app derives the host from the Expo host URI (`Constants.expoConfig.hostUri`, port 3001).
+- Demo staff accounts: `STF101/1111` (South Indian), `STF102/2222` (Chinese), `STF103/3333` (Snacks), `STF104/4444` (Beverages). Manage accounts in dashboard Settings (PIN 4–6 digits, one kitchen per account).
+
 ## Verify changes
 
 ```powershell
 npm test                        # from repo root
 npx tsc --noEmit                # from mobile/
+npx tsc --noEmit                # from staff-app/
 ```
 
 ## API quick reference
@@ -61,6 +74,9 @@ npx tsc --noEmit                # from mobile/
 - `GET /api/receipt-qr/:id` — SVG pickup QR (`canteen-pickup:<orderId>`)
 - `GET /api/ticket-qr/:ticketId` — SVG pickup QR for a kitchen ticket (same pickup QR)
 - `GET /api/item-qr/:orderId/:itemId` — SVG dish-ready QR (`canteen-ready:<orderId>:<itemId>`)
+- `POST /api/staff/login` `{ staffId, pin }` → `{ token, staff, stats }`; `GET /api/staff/me` (Bearer token) → `{ staff, stats }`; `POST /api/staff/logout`
+- `GET/POST /api/staff`, `PUT /api/staff/:id` — dashboard staff account management (never returns PIN hash/salt); `GET /api/state` staff entries include public fields + stats only, and no `staffSessions`
+- `POST /api/orders/:orderId/items/:itemId/prepare` — with `Authorization: Bearer <staff token>` enforces the staff member's kitchen (403 otherwise) and credits the first prepare to that staff member; no token = dashboard action
 
 ## Invariants to preserve
 
@@ -70,10 +86,12 @@ npx tsc --noEmit                # from mobile/
 - Remembered login: AsyncStorage key `campus-canteen.last-student.v1`, restored on launch; only "Switch student ID" removes it.
 - Order ahead, pay on arrival: `POST /api/orders` reserves stock, sets `status: 'Preparing'` and creates kitchen tickets immediately with `payment: 'Pending'`. Kitchens can prepare items before payment; `POST /api/orders/:id/pay` only confirms cash payment and preserves item/ticket statuses. Collection requires `payment === 'Paid'`. Pending filter = unpaid.
 - Item-ready alerts: `expo-notifications` local notification on order item transition to `Prepared` during polling (app must be open, regardless of payment). Item prepare/collect is per item (`POST /api/orders/:orderId/items/:itemId/prepare|collect`); order is `Collected` only when all items are collected. Kitchen tickets group items by kitchen.
-- Kitchen ticket print: date/time, order #, each dish with its own `canteen-ready:<orderId>:<itemId>` QR for staff scanning, then pickup QR (`canteen-pickup:<orderId>`) at the end. Expo app has **Kitchen staff scan** (login screen + Settings, no student login) which scans a dish QR and calls item prepare; student pickup scanner collects only paid items.
+- Kitchen ticket print: date/time, order #, each dish with its own `canteen-ready:<orderId>:<itemId>` QR for staff scanning, then pickup QR (`canteen-pickup:<orderId>`) at the end. Staff scan dish QRs in the separate `staff-app/` (Staff ID + PIN, remembered session under AsyncStorage key `campus-canteen.staff-session.v1`), which calls item prepare with its Bearer token; the student app has no staff scan mode, only the pickup scanner (paid items only).
+- Staff accounts: PINs hashed with scrypt + per-staff salt, sessions in `db.staffSessions`; never expose `pinHash`, `pinSalt` or sessions via `/api/state` or staff endpoints. Deactivating or resetting a PIN revokes that staff member's sessions. Work stats count distinct order IDs and line items where `preparedBy === staff.id` (first prepare only; rescans don't double-count), today by local calendar day.
+- Estimated ready time: `estimateMinutes` uses historical kitchen ticket durations from orders created within ±60 min of the current local time-of-day over the last 30 days (time from order creation to last item `preparedAt`, 0 < duration ≤ 240 min), averaged and rounded with a 1-minute minimum; falls back to 30-day kitchen average, then `5 + 2 × (queued + quantity)`.
 - Dashboard kitchen tickets board + kitchen overview open counts are scoped to today's local calendar day and hide `Collected` tickets; old tickets stay in order history/billing only.
 - Settings spending card label is **"Transaction history"**.
-- No auth/passwords — student ID lookup is demo-only.
+- Demo auth: student ID lookup has no password; dashboard endpoints are unauthenticated in this local prototype; staff app uses Staff ID + PIN tokens.
 
 ## Gotchas
 
