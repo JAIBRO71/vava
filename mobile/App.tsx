@@ -5,6 +5,7 @@ import { GlassView, isGlassEffectAPIAvailable, isLiquidGlassAvailable } from 'ex
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
+import Constants from 'expo-constants';
 
 type MenuItem = { id: string; name: string; price: number; stock: number; category: string; kitchenId: number; image?: string };
 type OrderItem = MenuItem & { quantity: number; status?: string };
@@ -81,7 +82,8 @@ function normalizePrefs(value: unknown): StudentPrefs {
     reduceMotion: Boolean(raw.reduceMotion)
   };
 }
-const API = process.env.EXPO_PUBLIC_API_URL || (Platform.OS === 'android' ? 'http://10.0.2.2:3000' : 'http://localhost:3000');
+const expoHost = Constants.expoConfig?.hostUri?.split(':')[0];
+const API = expoHost ? 'http://' + expoHost + ':3001' : (process.env.EXPO_PUBLIC_API_URL || (Platform.OS === 'android' ? 'http://10.0.2.2:3001' : 'http://localhost:3001'));
 const categories = ['All', 'Breakfast', 'Meals', 'Snacks', 'Drinks'];
 const kitchenLabels: Record<number, string> = { 1: 'South Indian', 2: 'Chinese', 3: 'Snacks', 4: 'Beverages' };
 const emoji: Record<string, string> = { Breakfast: '🥘', Meals: '🍜', Snacks: '🥪', Drinks: '☕' };
