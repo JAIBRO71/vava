@@ -192,19 +192,6 @@ function CartIcon({ active }: { active: boolean }) {
     <View style={[styles.cartWheel, { left: 21, backgroundColor: color }]} />
   </View>;
 }
-function QrIcon({ color }: { color?: string }) {
-  const { styles, colors, mode } = useBrand();
-  const iconColor = color || (mode === 'dark' ? colors.accent : colors.forest);
-  return <View style={styles.qrIcon} accessibilityElementsHidden importantForAccessibility="no">
-    <View style={[styles.qrFinder, styles.qrFinderTL, { borderColor: iconColor }]} />
-    <View style={[styles.qrFinder, styles.qrFinderTR, { borderColor: iconColor }]} />
-    <View style={[styles.qrFinder, styles.qrFinderBL, { borderColor: iconColor }]} />
-    <View style={[styles.qrDot, { left: 9, top: 9, backgroundColor: iconColor }]} />
-    <View style={[styles.qrDot, { left: 13, top: 9, backgroundColor: iconColor }]} />
-    <View style={[styles.qrDot, { left: 9, top: 13, backgroundColor: iconColor }]} />
-    <View style={[styles.qrDot, { left: 14, top: 14, backgroundColor: iconColor }]} />
-  </View>;
-}
 function PickupQr({ orderId }: { orderId: string }) {
   const { styles, colors, mode } = useBrand();
   const [qr, setQr] = useState<{ size: number; cells: number[] } | null>(null);
@@ -646,11 +633,6 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
     for (let i = 0; i < 4; i++) slots.push(new Date(d.getTime() + i * 30 * 60000));
     return slots;
   })();
-  function openPickupQr() {
-    const active = orders.find(o => o.payment === 'Paid' && o.status !== 'Collected' && o.status !== 'Closed');
-    setTab('orders');
-    if (active) setQrOrderId(active.id);
-  }
   function resetPayForm() {
     setPayMethod('UPI'); setUpiId(''); setCardNumber(''); setCardName(''); setCardExpiry(''); setCardCvv(''); setBank(onlineBanks[0]); setPayError('');
   }
@@ -748,7 +730,6 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
   return <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
     <View style={styles.header}><View style={styles.brandHeader}>{logo ? <Image source={{ uri: logo }} style={styles.headerLogo} resizeMode="contain" /> : null}<View style={styles.flex}><Text style={styles.eyebrow}>{name.toUpperCase()}</Text><Text style={styles.title}>{tab === 'menu' ? 'Food menu' : tab === 'cart' ? 'Your cart' : tab === 'orders' ? 'Your orders' : 'Settings'}</Text></View></View>
       <View style={styles.headerActions}>
-      <Pressable accessibilityRole="button" accessibilityLabel="Show pickup QR" onPress={openPickupQr} style={[styles.avatar, { backgroundColor: headerIconBg }]}><QrIcon color={headerIconColor} /></Pressable>
       <Pressable accessibilityRole="button" accessibilityLabel="Open settings" onPress={() => setTab('settings')} style={[styles.avatar, { backgroundColor: headerIconBg }]}><Text style={[styles.avatarText, { color: headerIconColor }]}>{student?.name.split(' ').map(n => n[0]).join('').slice(0, 2)}</Text></Pressable>
       </View>
     </View>
@@ -1109,12 +1090,6 @@ const baseStyles = StyleSheet.create({
   avatar: { width: 40, height: 40, borderRadius: 20, backgroundColor: '#dce9cf', alignItems: 'center', justifyContent: 'center' },
   avatarText: { color: '#274732', fontWeight: '800' },
   headerActions: { flexDirection: 'row', alignItems: 'center', gap: 9 },
-  qrIcon: { width: 20, height: 20 },
-  qrFinder: { position: 'absolute', width: 7, height: 7, borderWidth: 2, borderRadius: 1 },
-  qrFinderTL: { top: 0, left: 0 },
-  qrFinderTR: { top: 0, right: 0 },
-  qrFinderBL: { bottom: 0, left: 0 },
-  qrDot: { position: 'absolute', width: 3, height: 3, borderRadius: 0.5 },
   qrCard: { backgroundColor: '#fff', borderRadius: 14, borderWidth: 1, borderColor: '#dfe4db', padding: 14, gap: 8, alignItems: 'center' },
   qrOrderNumber: { color: '#21332c', fontSize: 21, fontWeight: '800', letterSpacing: -0.5 },
   qrCode: { backgroundColor: '#ffffff', borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
