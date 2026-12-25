@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AccessibilityInfo, ActivityIndicator, Animated, AppState, Easing, Image, KeyboardAvoidingView, Platform, Pressable, RefreshControl, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, View, useColorScheme } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, Alert, Animated, AppState, Easing, Image, KeyboardAvoidingView, Platform, Pressable, RefreshControl, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, View, useColorScheme } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -159,7 +159,7 @@ function StaffScanner({ session, onStatsRefresh, onSessionExpired }: { session: 
         const orderId = pickupMatch[1];
         const order = await api<Order>('orders/' + orderId, 'GET', undefined, session.token);
         if (order.status === 'Closed') throw new Error('This order closed at the end of the day.');
-        if (order.payment !== 'Paid') throw new Error('Payment is pending. Confirm cash at the billing counter before handing over.');
+        if (order.payment !== 'Paid') throw new Error('Payment is pending. Ask the student to pay online in the app or confirm cash at the billing counter.');
         if (order.status === 'Collected') {
           setBanner({ kind: 'info', title: 'Order #' + order.number, detail: order.studentId || orderId, meta: 'Already collected', note: 'No changes made.' });
           delay = 1900;
@@ -167,8 +167,25 @@ function StaffScanner({ session, onStatsRefresh, onSessionExpired }: { session: 
         }
         const pending = order.items.filter(i => i.status !== 'Prepared' && i.status !== 'Collected');
         if (pending.length) throw new Error('Not ready yet: ' + pending.map(i => i.quantity + ' × ' + i.name).join(', ') + '.');
+        const quantity = order.items.reduce((n, i) => n + i.quantity, 0);
+        const confirmed = await new Promise<boolean>(resolve => {
+          Alert.alert(
+            'Confirm pickup',
+            'Hand over Order #' + order.number + ' to ' + (order.studentId || 'this student') + '?\n\n' + quantity + (quantity === 1 ? ' item' : ' items') + ' · Payment Paid',
+            [
+              { text: 'Cancel', style: 'cancel', onPress: () => resolve(false) },
+              { text: 'Confirm pickup', onPress: () => resolve(true) }
+            ],
+            { cancelable: false }
+          );
+        });
+        if (!confirmed) {
+          setBanner({ kind: 'info', title: 'Pickup not confirmed', detail: 'Order #' + order.number + ' is still open.', meta: 'Not marked collected', note: 'Camera stays live — scan the next QR.' });
+          delay = 1900;
+          return;
+        }
+        setBanner({ kind: 'info', title: 'Marking Order #' + order.number + ' collected…', detail: (order.studentId || 'Student') + ' · Payment Paid', meta: 'Confirming pickup' });
         const updated = await api<Order>('staff/orders/' + orderId + '/collect', 'POST', undefined, session.token);
-        const quantity = updated.items.reduce((n, i) => n + i.quantity, 0);
         setBanner({ kind: 'success', title: 'Order #' + updated.number + ' handed over', detail: (updated.studentId || 'Student') + ' · ' + quantity + (quantity === 1 ? ' item' : ' items'), meta: 'Marked collected · Payment Paid', note: 'Student app updated.' });
         delay = 2200;
         onStatsRefresh();
@@ -218,7 +235,7 @@ function StaffScanner({ session, onStatsRefresh, onSessionExpired }: { session: 
         {!!banner.note && <Text style={styles.scanBannerNote}>{banner.note}</Text>}
       </View>}
     </View>
-    <Text style={styles.note}>{banner ? 'Camera stays live — the next QR will be accepted automatically.' : 'Scan a dish QR on the kitchen ticket to mark it ready, or scan a student pickup QR to hand over a paid, ready order.'}</Text>
+    <Text style={styles.note}>{banner ? 'Camera stays live — the next QR will be accepted automatically.' : 'Scan a dish QR to mark it ready, or scan a student pickup QR to confirm and hand over a paid, ready order.'}</Text>
   </View>;
 }
 function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSession | null; refreshBrand: () => Promise<void> }) {
@@ -303,6 +320,18 @@ function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSess
       else setTicketActionError(e instanceof Error ? e.message : 'Could not hand over the order.');
     } finally { setHandOverId(''); }
   }
+  function confirmHandOver(ticket: OpenTicket) {
+    if (handOverId) return;
+    Alert.alert(
+      'Confirm pickup',
+      'Hand over Order #' + ticket.orderNumber + ' to ' + (ticket.studentId || 'this student') + '?\n\nThis marks the paid order as collected.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Confirm pickup', onPress: () => { void handOver(ticket.orderId); } }
+      ],
+      { cancelable: true }
+    );
+  }
   if (!session) return <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
     <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.flex}>
       <ScrollView contentContainerStyle={styles.login} keyboardShouldPersistTaps="handled">
@@ -359,7 +388,7 @@ function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSess
           <Text style={styles.recentMeta}>Student {ticket.studentId}{ticket.pickupAt ? ' · Pickup ' + clockTime(ticket.pickupAt) : ''}{ticket.payment !== 'Paid' ? ' · Payment pending' : ''}</Text>
           {!!ticket.note && <Text style={styles.ticketNote}>Note: {ticket.note}</Text>}
           {ticket.items.map(item => <Text key={item.id} style={styles.ticketItemLine}>{item.quantity} × {item.name} · {itemStatusLabel(item.status)}</Text>)}
-          {ticket.canHandOver && <Pressable accessibilityRole="button" disabled={!!handOverId} onPress={() => handOver(ticket.orderId)} style={[styles.handoverButton, { backgroundColor: colors.forest }, !!handOverId && styles.disabled]}>
+          {ticket.canHandOver && <Pressable accessibilityRole="button" disabled={!!handOverId} onPress={() => confirmHandOver(ticket)} style={[styles.handoverButton, { backgroundColor: colors.forest }, !!handOverId && styles.disabled]}>
             <Text style={[styles.handoverButtonText, { color: readableOn(colors.forest) }]}>{handOverId === ticket.orderId ? 'Marking collected…' : 'Mark handed over'}</Text>
           </Pressable>}
         </View>) : <Text style={styles.sub}>No open tickets for {kitchenLabel(session.staff.kitchenId)} right now.</Text>}

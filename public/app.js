@@ -78,7 +78,7 @@ function menuPage() {
 function billingPage() {
   const allOrders = state.orders, todayOrders = allOrders.filter(o => today(o.createdAt));
   const showAll = billingView === 'all', shown = showAll ? allOrders : todayOrders;
-  return heading('Billing counter', 'Orders reach kitchens immediately. Confirm cash payments and hand over orders as students arrive.', `<button class="secondary" data-action="payment-report">Payment report</button> <button class="primary" data-action="new-order">${icon('plus')} New order</button>`) +
+  return heading('Billing counter', 'Orders reach kitchens immediately. Confirm cash or online payments and hand over orders as students arrive.', `<button class="secondary" data-action="payment-report">Payment report</button> <button class="primary" data-action="new-order">${icon('plus')} New order</button>`) +
     `<section class="panel"><div class="panel-heading"><div><div class="eyebrow">BILLING</div><h2>${showAll ? 'All order history' : 'Today’s orders'}</h2><small class="field-help">${showAll ? allOrders.length + ' orders across all dates' : todayOrders.length + ' ' + (todayOrders.length === 1 ? 'order' : 'orders') + ' placed today'} · older orders stay in history for billing and payment reports</small></div><div class="row-actions"><button class="${showAll ? 'secondary' : 'primary'}" data-action="billing-today">Today</button><button class="${showAll ? 'primary' : 'secondary'}" data-action="billing-all">All history</button></div></div>${orderRows(shown, showAll ? 'No orders in history yet.' : 'No orders placed today yet.')}</section>`;
 }
 function kitchensPage() {
@@ -345,9 +345,14 @@ function orderModal(id) {
   const o = state.orders.find(x => x.id === id); if (!o) return;
   const payBlock = o.payment === 'Paid'
     ? `<button class="secondary full" data-receipt="${esc(o.id)}">${icon('print')} Print paid receipt</button>`
-    : o.status === 'Closed' ? '' : `<p class="field-help">Kitchen tickets are already preparing — confirm payment when the student arrives.</p><button class="primary full" data-pay="${esc(o.id)}">Confirm cash received</button>`;
+    : o.status === 'Closed' ? '' : `<p class="field-help">Kitchen tickets are already preparing — the student can pay online in the app, or confirm cash when they arrive.</p><button class="primary full" data-pay="${esc(o.id)}">Confirm cash received</button>`;
+  const paymentMethod = o.payment === 'Paid' && o.paymentMethod ? `<p>Method <b>${esc(o.paymentMethod)}${o.paymentChannel ? ' · ' + esc(o.paymentChannel) : ''}${o.paymentDetail ? ' · ' + esc(o.paymentDetail) : ''}</b></p>` : '';
   const collectedBy = o.collectedByName ? `<p>Handed over by <b>${esc(o.collectedByName)}</b>${o.collectedByStaffCode ? ' (' + esc(o.collectedByStaffCode) + ')' : ''}${o.collectedAt ? ' · ' + dateTime(o.collectedAt) : ''}</p>` : '';
-  openModal(`Order #${o.number}`, `<div class="detail"><p>Student <b>${esc(o.studentId)}</b></p><p>Payment ${badge(o.payment)}</p>${o.transactionId ? `<p>Transaction ID <b>${esc(o.transactionId)}</b></p>` : ''}<p>Status ${badge(o.status)}</p>${o.pickupAt ? `<p>Pickup time <b>${time(o.pickupAt)}</b></p>` : ''}<p>Estimated ready <b>${readyEstimate(o)}</b></p>${o.note ? `<div class="order-note">Note: ${esc(o.note)}</div>` : ''}<ul>${o.items.map(i => `<li>${i.quantity} × ${esc(i.name)} <b>${money(i.price * i.quantity)}</b>${i.status ? ' ' + badge(i.status === 'Prepared' ? 'Ready' : i.status) : ''}</li>`).join('')}</ul><div class="total">Total <b>${money(o.total)}</b></div>${collectedBy}${o.status === 'Closed' ? `<p class="field-help">Closed automatically at the end of the day${o.closedAt ? ' (' + dateTime(o.closedAt) + ')' : ''}. It stays in order history and billing records.</p>` : ''}${payBlock}${o.status === 'Ready' && o.payment === 'Paid' ? `<button class="primary full" data-collect="${esc(o.id)}">Mark handed over</button>` : ''}${(o.tickets || []).length ? `<button class="secondary full" data-nav="kitchens" data-action="close-nav">View kitchen tickets</button>` : ''}</div>`);
+  openModal(`Order #${o.number}`, `<div class="detail"><p>Student <b>${esc(o.studentId)}</b></p><p>Payment ${badge(o.payment)}</p>${paymentMethod}${o.transactionId ? `<p>Transaction ID <b>${esc(o.transactionId)}</b></p>` : ''}<p>Status ${badge(o.status)}</p>${o.pickupAt ? `<p>Pickup time <b>${time(o.pickupAt)}</b></p>` : ''}<p>Estimated ready <b>${readyEstimate(o)}</b></p>${o.note ? `<div class="order-note">Note: ${esc(o.note)}</div>` : ''}<ul>${o.items.map(i => `<li>${i.quantity} × ${esc(i.name)} <b>${money(i.price * i.quantity)}</b>${i.status ? ' ' + badge(i.status === 'Prepared' ? 'Ready' : i.status) : ''}</li>`).join('')}</ul><div class="total">Total <b>${money(o.total)}</b></div>${collectedBy}${o.status === 'Closed' ? `<p class="field-help">Closed automatically at the end of the day${o.closedAt ? ' (' + dateTime(o.closedAt) + ')' : ''}. It stays in order history and billing records.</p>` : ''}${payBlock}${o.status === 'Ready' && o.payment === 'Paid' ? `<button class="primary full" data-confirm-pickup="${esc(o.id)}">Mark handed over</button>` : ''}${(o.tickets || []).length ? `<button class="secondary full" data-nav="kitchens" data-action="close-nav">View kitchen tickets</button>` : ''}</div>`);
+}
+function confirmPickupModal(id) {
+  const o = state.orders.find(x => x.id === id); if (!o) return;
+  openModal('Confirm pickup', `<div class="detail"><p>Order <b>#${o.number}</b></p><p>Student <b>${esc(o.studentId)}</b></p><p>Total <b>${money(o.total)}</b></p><p>Payment <b>${esc(o.payment)}${o.paymentMethod ? ' · ' + esc(o.paymentMethod) : ''}</b></p><div class="order-note">Hand over all items to the student and mark Order #${o.number} as collected?</div><div class="ticket-actions"><button class="secondary" data-action="close">Cancel</button><button class="primary" data-collect="${esc(o.id)}">Confirm pickup</button></div></div>`);
 }
 async function printContent(content, report = false) {
   const root = document.querySelector('#print-root');
@@ -358,7 +363,7 @@ async function printContent(content, report = false) {
 window.addEventListener('afterprint', () => { document.querySelector('#print-root').innerHTML = ''; });
 async function printReceipt(id) {
   const order = state.orders.find(o => o.id === id && o.payment === 'Paid'); if (!order) return;
-  await printContent(`<h2>CAMPUS CANTEEN</h2><p>PAID RECEIPT</p><h2>#${order.number}</h2><p>${esc(order.studentId)} · ${time(order.createdAt)}</p><hr><ul>${order.items.map(i => `<li>${i.quantity} × ${esc(i.name)} — ${money(i.quantity * i.price)}</li>`).join('')}</ul><hr><h2>Total ${money(order.total)}</h2><p>Payment received</p>${order.transactionId ? `<p>Transaction ID: ${esc(order.transactionId)}</p>` : ''}`);
+  await printContent(`<h2>CAMPUS CANTEEN</h2><p>PAID RECEIPT</p><h2>#${order.number}</h2><p>${esc(order.studentId)} · ${time(order.createdAt)}</p><hr><ul>${order.items.map(i => `<li>${i.quantity} × ${esc(i.name)} — ${money(i.quantity * i.price)}</li>`).join('')}</ul><hr><h2>Total ${money(order.total)}</h2><p>Payment received${order.paymentMethod ? ' · ' + esc(order.paymentMethod) : ''}${order.paymentChannel === 'Online' ? ' (online)' : ''}</p>${order.paymentDetail ? `<p>${esc(order.paymentDetail)}</p>` : ''}${order.transactionId ? `<p>Transaction ID: ${esc(order.transactionId)}</p>` : ''}`);
 }
 async function printTicket(id) {
   const order = state.orders.find(o => (o.tickets || []).some(t => t.id === id)); if (!order) return;
@@ -417,6 +422,7 @@ document.addEventListener('click', async e => {
     if (b.dataset.pay) { await request(`orders/${b.dataset.pay}/pay`, 'POST'); await refresh(); orderModal(b.dataset.pay); toast('Payment confirmed.'); }
     if (b.dataset.itemId && b.dataset.orderId) { await request(`orders/${b.dataset.orderId}/items/${b.dataset.itemId}/prepare`, 'POST'); await refresh(); toast('Item marked ready.'); }
     if (b.dataset.prepare) { await request(`tickets/${b.dataset.prepare}/prepare`, 'POST'); await refresh(); toast('Ticket items marked ready.'); }
+    if (b.dataset.confirmPickup) confirmPickupModal(b.dataset.confirmPickup);
     if (b.dataset.collect) { await request(`orders/${b.dataset.collect}/collect`, 'POST'); await refresh(); closeModal(); toast('Order handed over and marked collected.'); }
     if (b.dataset.print) await printTicket(b.dataset.print);
     if (b.dataset.receipt) await printReceipt(b.dataset.receipt);

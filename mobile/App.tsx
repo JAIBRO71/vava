@@ -9,7 +9,8 @@ import Constants from 'expo-constants';
 type MenuItem = { id: string; name: string; description?: string; price: number; stock: number; category: string; kitchenId: number; image?: string };
 type OrderItem = MenuItem & { quantity: number; status?: string };
 type OrderTicket = { id: string; kitchenId: number; status: string; items: OrderItem[] };
-type Order = { id: string; number: number; studentId: string; total: number; payment: string; transactionId?: string; status: string; createdAt?: string; paidAt?: string; closedAt?: string; note?: string; pickupAt?: string; estimatedMinutes?: number; estimatedReadyAt?: string; items: OrderItem[]; tickets?: OrderTicket[] };
+type Order = { id: string; number: number; studentId: string; total: number; payment: string; paymentMethod?: string; paymentDetail?: string; paymentChannel?: string; transactionId?: string; status: string; createdAt?: string; paidAt?: string; closedAt?: string; note?: string; pickupAt?: string; estimatedMinutes?: number; estimatedReadyAt?: string; items: OrderItem[]; tickets?: OrderTicket[] };
+type OnlinePayMethod = 'UPI' | 'Card' | 'NetBanking';
 type SpendingRange = 'today' | '7d' | '30d' | 'all' | 'custom';
 type SpendingData = { studentId: string; from: string | null; to: string | null; orders: Order[]; summary: { totalSpent: number; pendingTotal: number; paidCount: number; pendingCount: number; itemCount: number } };
 type DemoStudent = { id: string; name: string; department: string; year: number };
@@ -75,11 +76,11 @@ async function notifyItemsReady(order: Order, items: OrderItem[]) {
     const names = items.map(i => i.quantity + ' × ' + i.name).join(', ');
     const allReady = order.status === 'Ready';
     const unpaid = order.payment !== 'Paid';
-    const nextStep = unpaid ? 'Pay at the billing counter, then show your pickup QR to staff.' : 'Show your pickup QR in Your orders to collect.';
+    const nextStep = unpaid ? 'Pay online in the app or at the billing counter, then show your pickup QR to staff.' : 'Show your pickup QR in Your orders to collect.';
     await Notifications.scheduleNotificationAsync({
       content: {
         title: allReady ? 'Order #' + order.number + ' is ready' : 'Order #' + order.number + ': items ready',
-        body: (names ? names + ' — ' : '') + (allReady && unpaid ? 'Your order is ready. Pay at the billing counter to collect it.' : nextStep),
+        body: (names ? names + ' — ' : '') + (allReady && unpaid ? 'Your order is ready. Pay online in the app or at the billing counter to collect it.' : nextStep),
         data: { orderId: order.id },
         sound: 'default'
       },
@@ -97,6 +98,8 @@ function normalizePrefs(value: unknown): StudentPrefs {
 const expoHost = Constants.expoConfig?.hostUri?.split(':')[0];
 const API = expoHost ? 'http://' + expoHost + ':3001' : (process.env.EXPO_PUBLIC_API_URL || (Platform.OS === 'android' ? 'http://10.0.2.2:3001' : 'http://localhost:3001'));
 const categories = ['All', 'Breakfast', 'Meals', 'Snacks', 'Drinks'];
+const onlineBanks = ['Campus Bank', 'State Bank of India', 'HDFC Bank', 'ICICI Bank', 'Axis Bank'];
+const payMethods: [OnlinePayMethod, string][] = [['UPI', 'UPI'], ['Card', 'Card'], ['NetBanking', 'Net banking']];
 const kitchenLabels: Record<number, string> = { 1: 'South Indian', 2: 'Chinese', 3: 'Snacks', 4: 'Beverages' };
 const emoji: Record<string, string> = { Breakfast: '🥘', Meals: '🍜', Snacks: '🥪', Drinks: '☕' };
 const rupees = (n: number) => '₹' + n.toLocaleString('en-IN', { maximumFractionDigits: 2 });
@@ -192,10 +195,14 @@ function CartIcon({ active }: { active: boolean }) {
 function QrIcon({ color }: { color?: string }) {
   const { styles, colors, mode } = useBrand();
   const iconColor = color || (mode === 'dark' ? colors.accent : colors.forest);
-  return <View style={styles.scanIcon} accessibilityElementsHidden importantForAccessibility="no">
-    <View style={[styles.scanCorner, styles.scanTL, { borderColor: iconColor }]} /><View style={[styles.scanCorner, styles.scanTR, { borderColor: iconColor }]} />
-    <View style={[styles.scanCorner, styles.scanBL, { borderColor: iconColor }]} /><View style={[styles.scanCorner, styles.scanBR, { borderColor: iconColor }]} />
-    <View style={[styles.scanLine, { backgroundColor: iconColor }]} />
+  return <View style={styles.qrIcon} accessibilityElementsHidden importantForAccessibility="no">
+    <View style={[styles.qrFinder, styles.qrFinderTL, { borderColor: iconColor }]} />
+    <View style={[styles.qrFinder, styles.qrFinderTR, { borderColor: iconColor }]} />
+    <View style={[styles.qrFinder, styles.qrFinderBL, { borderColor: iconColor }]} />
+    <View style={[styles.qrDot, { left: 9, top: 9, backgroundColor: iconColor }]} />
+    <View style={[styles.qrDot, { left: 13, top: 9, backgroundColor: iconColor }]} />
+    <View style={[styles.qrDot, { left: 9, top: 13, backgroundColor: iconColor }]} />
+    <View style={[styles.qrDot, { left: 14, top: 14, backgroundColor: iconColor }]} />
   </View>;
 }
 function PickupQr({ orderId }: { orderId: string }) {
@@ -362,6 +369,17 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
   const [passwordError, setPasswordError] = useState('');
   const [passwordStatus, setPasswordStatus] = useState('');
   const [qrOrderId, setQrOrderId] = useState<string | null>(null);
+  const [payOrderId, setPayOrderId] = useState<string | null>(null);
+  const [cartPayMode, setCartPayMode] = useState<'counter' | 'online'>('counter');
+  const [payMethod, setPayMethod] = useState<OnlinePayMethod>('UPI');
+  const [upiId, setUpiId] = useState('');
+  const [cardNumber, setCardNumber] = useState('');
+  const [cardName, setCardName] = useState('');
+  const [cardExpiry, setCardExpiry] = useState('');
+  const [cardCvv, setCardCvv] = useState('');
+  const [bank, setBank] = useState(onlineBanks[0]);
+  const [payBusy, setPayBusy] = useState(false);
+  const [payError, setPayError] = useState('');
   const [tab, setTab] = useState<Tab>('menu');
   const [menu, setMenu] = useState<MenuItem[]>([]);
   const [category, setCategory] = useState('All');
@@ -521,7 +539,8 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
     persistSession(null);
     setEntry(''); setPassword(''); setLoginError('');
     setCurrentPassword(''); setNewPassword(''); setConfirmPassword(''); setPasswordError(''); setPasswordStatus('');
-    setCart({}); setOrderNote(''); setPickupAt(null); setFavouritesOnly(false); setOrders([]);
+    setCart({}); setOrderNote(''); setPickupAt(null); setCartPayMode('counter'); setFavouritesOnly(false); setOrders([]);
+    setPayOrderId(null); setPayBusy(false); setPayMethod('UPI'); setUpiId(''); setCardNumber(''); setCardName(''); setCardExpiry(''); setCardCvv(''); setBank(onlineBanks[0]); setPayError('');
     setOrdersLoading(false); setOrdersError(''); setOrderFilter('all');
     setPrefsStatus(''); setSpending(null); setSpendingError(''); setSpendingRange('today'); setShowAllSpending(false); setTab('menu');
     if (token) api('students/logout', 'POST', undefined, token).catch(() => {});
@@ -632,6 +651,16 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
     setTab('orders');
     if (active) setQrOrderId(active.id);
   }
+  function resetPayForm() {
+    setPayMethod('UPI'); setUpiId(''); setCardNumber(''); setCardName(''); setCardExpiry(''); setCardCvv(''); setBank(onlineBanks[0]); setPayError('');
+  }
+  function openOnlinePay(orderId: string) {
+    resetPayForm(); setPayOrderId(orderId); setQrOrderId(null); setTab('orders');
+  }
+  function closeOnlinePay() {
+    if (payBusy) return;
+    setPayOrderId(null); setPayError('');
+  }
   function selectTab(next: Tab) {
     if (next === 'menu') {
       const now = Date.now();
@@ -647,7 +676,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
     setCart(c => ({ ...c, [item.id]: Math.max(0, Math.min(item.stock, (c[item.id] || 0) + delta)) }));
   }
   function clearCart() {
-    setCart({}); setOrderNote(''); setPickupAt(null);
+    setCart({}); setOrderNote(''); setPickupAt(null); setCartPayMode('counter');
   }
   function reorder(order: Order) {
     const next = { ...cart };
@@ -666,12 +695,38 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
   }
   async function placeOrder() {
     if (busy || !count) return;
+    const payOnlineAfter = cartPayMode === 'online';
     setBusy(true);
     try {
       const order = await api<Order>('orders', 'POST', { studentId, items: lines.map(i => ({ id: i.id, quantity: cart[i.id] })), note: orderNote.trim(), ...(pickupAt ? { pickupAt } : {}) });
-      setOrders(o => [order, ...o.filter(existing => existing.id !== order.id)]); setOrderFilter('all'); clearCart(); setTab('orders'); loadSpending();
+      setOrders(o => [order, ...o.filter(existing => existing.id !== order.id)]); setOrderFilter('all'); clearCart(); setTab('orders');
+      if (payOnlineAfter) { resetPayForm(); setPayOrderId(order.id); }
+      loadSpending();
     } catch (e) { Alert.alert('Order could not be placed', e instanceof Error ? e.message : 'Please try again.'); }
     finally { setBusy(false); }
+  }
+  async function payOnline(order: Order) {
+    if (payBusy || !sessionToken) return;
+    setPayBusy(true); setPayError('');
+    try {
+      const payload = payMethod === 'UPI' ? { method: 'UPI', upiId: upiId.trim() }
+        : payMethod === 'Card' ? { method: 'Card', cardNumber, cardName: cardName.trim(), expiry: cardExpiry.trim(), cvv: cardCvv }
+        : { method: 'NetBanking', bank };
+      const updated = await api<Order>('orders/' + order.id + '/pay-online', 'POST', payload, sessionToken);
+      setOrders(current => current.map(o => o.id === updated.id ? updated : o));
+      setPayOrderId(null); setPayError(''); setCartPayMode('counter'); resetPayForm();
+      setQrOrderId(updated.id);
+      loadSpending();
+      Alert.alert('Payment successful', 'Order #' + updated.number + ' is paid' + (updated.paymentMethod ? ' via ' + updated.paymentMethod : '') + '. Show your pickup QR to canteen staff when it is ready.');
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        persistSession(null); setPayOrderId(null);
+        setEntry(studentId);
+        setLoginError('Your session ended. Sign in again.');
+        return;
+      }
+      setPayError(e instanceof Error ? e.message : 'Payment could not be completed.');
+    } finally { setPayBusy(false); }
   }
   function Stepper({ item }: { item: MenuItem }) {
     const q = cart[item.id] || 0;
@@ -750,8 +805,19 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
         <Text style={styles.label}>Order note (optional)</Text>
         <TextInput value={orderNote} onChangeText={setOrderNote} placeholder="e.g. less spicy, no onion" placeholderTextColor="#89988e" style={[styles.input, styles.noteInput]} maxLength={200} multiline />
         <View style={styles.total}><Text style={styles.sectionTitle}>Total</Text><Text style={styles.sectionTitle}>{rupees(total)}</Text></View>
-        <Text style={styles.sub}>Cash at billing counter · Your order goes straight to the kitchen. Pay when you arrive to collect it.</Text>
-        <Action title={busy ? 'Placing order…' : 'Place order · ' + rupees(total)} disabled={busy} onPress={placeOrder} />
+        <View style={styles.pickupBox}>
+          <Text style={styles.label}>Payment</Text>
+          <View style={styles.segmentRow}>
+            {([['counter', 'Pay at counter'], ['online', 'Pay online']] as const).map(([value, label]) => {
+              const active = cartPayMode === value;
+              return <Pressable key={value} accessibilityRole="button" accessibilityState={{ selected: active }} onPress={() => setCartPayMode(value)} style={[styles.segment, active && { backgroundColor: colors.forest, borderColor: colors.forest }]}>
+                <Text style={[styles.segmentText, active && { color: readableOn(colors.forest), fontWeight: '800' }]}>{label}</Text>
+              </Pressable>;
+            })}
+          </View>
+          <Text style={styles.note}>{cartPayMode === 'online' ? 'Pay in the app after placing the order via UPI, card or net banking (demo payment — no real money is charged).' : 'Cash at billing counter · Your order goes straight to the kitchen. Pay when you arrive to collect it.'}</Text>
+        </View>
+        <Action title={busy ? 'Placing order…' : cartPayMode === 'online' ? 'Place order & pay online · ' + rupees(total) : 'Place order · ' + rupees(total)} disabled={busy} onPress={placeOrder} />
         {!!addOns.length && <View style={styles.addOnsBox}>
           <Text style={styles.sectionTitle}>Goes well with</Text>
           <Text style={styles.note}>Suggested add-ons from the canteen menu.</Text>
@@ -784,31 +850,76 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
       </ScrollView>
       {!ordersLoading && !ordersError && !orders.length && <Text style={styles.sub}>No orders yet today. Add food from the menu to place one.</Text>}
       {!!orders.length && !filteredOrders.length && !ordersLoading && <Text style={styles.sub}>No {orderFilters.find(([key]) => key === orderFilter)?.[1].toLowerCase()} orders today.</Text>}
-      {filteredOrders.map(o => <View key={o.id} style={styles.orderCard}><View style={styles.total}><Text style={styles.sectionTitle}>#{o.number}</Text><Text style={[styles.status, o.status === 'Closed' && { backgroundColor: mode === 'dark' ? '#3a3f48' : '#eceee8', color: mode === 'dark' ? '#c3cad4' : '#5b665f' }]}>{o.status}</Text></View>
+      {filteredOrders.map(o => {
+        const canPayOnline = o.payment !== 'Paid' && o.status !== 'Closed';
+        const checkingOut = payOrderId === o.id && canPayOnline;
+        return <View key={o.id} style={styles.orderCard}><View style={styles.total}><Text style={styles.sectionTitle}>#{o.number}</Text><Text style={[styles.status, o.status === 'Closed' && { backgroundColor: mode === 'dark' ? '#3a3f48' : '#eceee8', color: mode === 'dark' ? '#c3cad4' : '#5b665f' }]}>{o.status}</Text></View>
         {!!o.createdAt && <Text style={styles.note}>Ordered at {clockTime(o.createdAt)}</Text>}
         {!!o.pickupAt && <Text style={styles.note}>Pickup time: {clockTime(o.pickupAt)}</Text>}
         {!!o.note && <Text style={styles.note}>Note: {o.note}</Text>}
         {o.items.map(i => <Text key={i.id} style={styles.sub}>{i.quantity} × {i.name}{i.status === 'Prepared' ? ' · Ready' : i.status === 'Collected' ? ' · Picked up' : ''}</Text>)}
-        <Text style={styles.price}>{rupees(o.total)} · {o.payment}</Text>
+        <Text style={styles.price}>{rupees(o.total)} · {o.payment}{o.paymentMethod ? ' · ' + o.paymentMethod : ''}</Text>
         {!!readyEstimate(o) && <Text style={styles.sub}>Estimated ready: {readyEstimate(o)}</Text>}
         {o.status === 'Closed' ? <Text style={styles.note}>Closed automatically at the end of the day. It stays in Transaction history.</Text> : <>
-          {o.status === 'Preparing' && !!itemNames(o, ['Prepared']) && <Text style={styles.note}>Ready now: {itemNames(o, ['Prepared'])} — {o.payment === 'Paid' ? 'show your pickup QR to canteen staff to collect.' : 'pay at the billing counter when you arrive.'}</Text>}
+          {o.status === 'Preparing' && !!itemNames(o, ['Prepared']) && <Text style={styles.note}>Ready now: {itemNames(o, ['Prepared'])} — {o.payment === 'Paid' ? 'show your pickup QR to canteen staff to collect.' : 'pay online in the app or at the billing counter when you arrive.'}</Text>}
           {o.status !== 'Collected' && !!itemNames(o, ['Collected']) && <Text style={styles.note}>Picked up: {itemNames(o, ['Collected'])}</Text>}
-          {o.payment !== 'Paid' && <Text style={styles.note}>{o.status === 'Ready' ? 'Your food is ready — pay at the billing counter and show your pickup QR to staff.' : 'Kitchen is preparing your order. Pay at the billing counter when you arrive.'}</Text>}
+          {o.payment !== 'Paid' && <Text style={styles.note}>{o.status === 'Ready' ? 'Your food is ready — pay online in the app or at the billing counter, then show your pickup QR to staff.' : 'Kitchen is preparing your order. Pay online in the app or at the billing counter when you arrive.'}</Text>}
           {o.status === 'Ready' && o.payment === 'Paid' && <Text style={styles.note}>Ready for pickup — show your pickup QR to canteen staff to hand over.</Text>}
         </>}
+        {o.payment === 'Paid' && <Text style={styles.note}>{o.paymentChannel === 'Online' ? 'Paid online' : 'Paid at billing counter'}{o.paymentMethod ? ' · ' + o.paymentMethod : ''}{o.paymentDetail ? ' · ' + o.paymentDetail : ''}</Text>}
         {o.transactionId && <Text style={styles.note}>Transaction ID: {o.transactionId}</Text>}
         <View style={styles.orderActionsRow}>
           <Pressable accessibilityRole="button" onPress={() => reorder(o)} style={[styles.outlineButton, styles.smallButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}><Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Reorder</Text></Pressable>
+          {canPayOnline && <Pressable accessibilityRole="button" onPress={() => checkingOut ? closeOnlinePay() : openOnlinePay(o.id)} style={styles.payOnlineButton}><Text style={[styles.payOnlineButtonText, { color: readableOn(colors.forest) }]}>{checkingOut ? 'Close payment' : 'Pay online'}</Text></Pressable>}
           {o.payment === 'Paid' && o.status !== 'Collected' && o.status !== 'Closed' && <Pressable accessibilityRole="button" onPress={() => setQrOrderId(current => current === o.id ? null : o.id)} style={[styles.outlineButton, styles.smallButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}><Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>{qrOrderId === o.id ? 'Hide pickup QR' : 'Show pickup QR'}</Text></Pressable>}
         </View>
+        {checkingOut && <View style={styles.checkoutCard}>
+          <View style={styles.total}><Text style={styles.sectionTitle}>Pay online</Text><Text style={styles.price}>{rupees(o.total)}</Text></View>
+          <Text style={styles.note}>Order #{o.number} · Demo online payment — no real money is charged and full card details are never stored.</Text>
+          <View style={styles.segmentRow}>
+            {payMethods.map(([value, label]) => {
+              const active = payMethod === value;
+              return <Pressable key={value} accessibilityRole="button" accessibilityState={{ selected: active }} onPress={() => { setPayMethod(value); setPayError(''); }} style={[styles.segment, active && { backgroundColor: colors.forest, borderColor: colors.forest }]}>
+                <Text style={[styles.segmentText, active && { color: readableOn(colors.forest), fontWeight: '800' }]}>{label}</Text>
+              </Pressable>;
+            })}
+          </View>
+          {payMethod === 'UPI' && <>
+            <Text style={styles.label}>UPI ID</Text>
+            <TextInput value={upiId} onChangeText={setUpiId} autoCapitalize="none" autoCorrect={false} placeholder="yourname@bank" placeholderTextColor="#89988e" style={styles.input} maxLength={100} />
+            <Text style={styles.note}>Demo: try demo@campus — any valid UPI ID works.</Text>
+          </>}
+          {payMethod === 'Card' && <>
+            <Text style={styles.label}>Card number</Text>
+            <TextInput value={cardNumber} onChangeText={setCardNumber} keyboardType="number-pad" placeholder="1234 5678 9012 3456" placeholderTextColor="#89988e" style={styles.input} maxLength={19} />
+            <Text style={styles.label}>Name on card</Text>
+            <TextInput value={cardName} onChangeText={setCardName} autoCapitalize="words" placeholder="Student name" placeholderTextColor="#89988e" style={styles.input} maxLength={60} />
+            <View style={styles.dateRow}>
+              <View style={styles.flex}><Text style={styles.label}>Expiry</Text><TextInput value={cardExpiry} onChangeText={setCardExpiry} placeholder="MM/YY" placeholderTextColor="#89988e" keyboardType="numbers-and-punctuation" style={styles.input} maxLength={5} /></View>
+              <View style={styles.flex}><Text style={styles.label}>CVV</Text><TextInput value={cardCvv} onChangeText={setCardCvv} placeholder="123" placeholderTextColor="#89988e" keyboardType="number-pad" secureTextEntry style={styles.input} maxLength={4} /></View>
+            </View>
+            <Text style={styles.note}>Demo card: 4111 1111 1111 1111 · any future MM/YY · any 3-digit CVV. Only the last 4 digits are saved.</Text>
+          </>}
+          {payMethod === 'NetBanking' && <>
+            <Text style={styles.label}>Choose bank</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+              {onlineBanks.map(name => {
+                const active = bank === name;
+                return <Pressable key={name} accessibilityRole="button" accessibilityState={{ selected: active }} onPress={() => { setBank(name); setPayError(''); }} style={[styles.chip, active && styles.chipActive, active && { backgroundColor: colors.accent, borderColor: colors.accent }]}><Text style={[styles.chipText, active && styles.chipTextActive, active && { color: readableOn(colors.accent) }]}>{name}</Text></Pressable>;
+              })}
+            </ScrollView>
+          </>}
+          {!!payError && <Text style={styles.error}>{payError}</Text>}
+          <Action title={payBusy ? 'Processing payment…' : 'Pay ' + rupees(o.total)} disabled={payBusy} onPress={() => payOnline(o)} />
+          <Pressable accessibilityRole="button" disabled={payBusy} onPress={closeOnlinePay} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}><Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Cancel</Text></Pressable>
+        </View>}
         {qrOrderId === o.id && o.payment === 'Paid' && o.status !== 'Collected' && o.status !== 'Closed' && <View style={styles.qrCard}>
           <Text style={styles.qrOrderNumber}>Order #{o.number}</Text>
           <Text style={styles.note}>Student {o.studentId} · {rupees(o.total)} · Paid</Text>
           <PickupQr orderId={o.id} />
           <Text style={styles.note}>Show this QR to canteen staff. Staff scan it to hand over your order and mark it collected.</Text>
         </View>}
-      </View>)}
+      </View>; })}
     </ScrollView>}
     {tab === 'settings' && <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: 20 + navHeight + 16 }]}>
       <View style={styles.orderCard}>
@@ -885,14 +996,14 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
             {spending.summary.paidCount} {spending.summary.paidCount === 1 ? 'paid order' : 'paid orders'} · {spending.summary.itemCount} {spending.summary.itemCount === 1 ? 'item' : 'items'}
           </Text>
           {spending.summary.pendingCount > 0 && <Text style={[styles.spendingPending, { color: colors.accent }]}>
-            Pending at counter: {rupees(spending.summary.pendingTotal)} ({spending.summary.pendingCount})
+            Unpaid: {rupees(spending.summary.pendingTotal)} ({spending.summary.pendingCount})
           </Text>}
         </View>}
         {spending && spending.orders.length > 0 && <View style={styles.spendingList}>
           {(showAllSpending ? spending.orders : spending.orders.slice(0, 5)).map(o => <View key={o.id} style={[styles.spendingRow, { borderTopColor: mode === 'dark' ? '#3a3f48' : '#e5eae0' }]}>
             <View style={styles.flex}>
               <Text style={[styles.spendingRowTitle, { color: mode === 'dark' ? '#f1f3f6' : '#21332c' }]}>#{o.number} · {shortDate(o.paidAt || o.createdAt)}</Text>
-              <Text style={styles.note}>{(o.status === 'Closed' ? 'Closed · ' : '') + o.payment + ' · ' + o.items.reduce((n, i) => n + i.quantity, 0) + ' items'}</Text>
+              <Text style={styles.note}>{(o.status === 'Closed' ? 'Closed · ' : '') + o.payment + (o.payment === 'Paid' && o.paymentMethod ? ' · ' + o.paymentMethod : '') + ' · ' + o.items.reduce((n, i) => n + i.quantity, 0) + ' items'}</Text>
               <Pressable accessibilityRole="button" onPress={() => reorder(o)} hitSlop={6}><Text style={[styles.reorderLink, { color: mode === 'dark' ? colors.accent : colors.forest }]}>Reorder</Text></Pressable>
             </View>
             <Text style={[styles.price, o.payment !== 'Paid' && styles.spendingUnpaid]}>{rupees(o.total)}</Text>
@@ -954,7 +1065,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
           <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Enable order-ready alerts</Text>
         </Pressable>
         {!!alertStatus && <Text style={styles.note}>{alertStatus}</Text>}
-        <Text style={styles.note}>Orders start preparing right away. You get an alert as soon as any item becomes ready while the app is open — pay at the billing counter, then show your pickup QR in Your orders. Canteen staff scan it or tap Mark handed over to mark your order collected.</Text>
+        <Text style={styles.note}>Orders start preparing right away. You get an alert as soon as any item becomes ready while the app is open — pay online in Your orders or at the billing counter, then show your pickup QR. Canteen staff scan it and confirm pickup to hand over your order.</Text>
         <View style={styles.settingMeta}>
           <Text style={styles.note}>Canteen: {name}</Text>
           <Text style={styles.note}>Server: {API}</Text>
@@ -998,13 +1109,12 @@ const baseStyles = StyleSheet.create({
   avatar: { width: 40, height: 40, borderRadius: 20, backgroundColor: '#dce9cf', alignItems: 'center', justifyContent: 'center' },
   avatarText: { color: '#274732', fontWeight: '800' },
   headerActions: { flexDirection: 'row', alignItems: 'center', gap: 9 },
-  scanIcon: { width: 20, height: 20 },
-  scanCorner: { position: 'absolute', width: 7, height: 7, borderColor: '#274732' },
-  scanTL: { top: 0, left: 0, borderTopWidth: 4, borderLeftWidth: 2, borderTopLeftRadius: 2 },
-  scanTR: { top: 0, right: 0, borderTopWidth: 2, borderRightWidth: 2, borderTopRightRadius: 2 },
-  scanBL: { bottom: 0, left: 0, borderBottomWidth: 2, borderLeftWidth: 2, borderBottomLeftRadius: 2 },
-  scanBR: { bottom: 0, right: 0, borderBottomWidth: 2, borderRightWidth: 2, borderBottomRightRadius: 2 },
-  scanLine: { position: 'absolute', left: 3, right: 3, top: 9, height: 2, backgroundColor: '#274732' },
+  qrIcon: { width: 20, height: 20 },
+  qrFinder: { position: 'absolute', width: 7, height: 7, borderWidth: 2, borderRadius: 1 },
+  qrFinderTL: { top: 0, left: 0 },
+  qrFinderTR: { top: 0, right: 0 },
+  qrFinderBL: { bottom: 0, left: 0 },
+  qrDot: { position: 'absolute', width: 3, height: 3, borderRadius: 0.5 },
   qrCard: { backgroundColor: '#fff', borderRadius: 14, borderWidth: 1, borderColor: '#dfe4db', padding: 14, gap: 8, alignItems: 'center' },
   qrOrderNumber: { color: '#21332c', fontSize: 21, fontWeight: '800', letterSpacing: -0.5 },
   qrCode: { backgroundColor: '#ffffff', borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
@@ -1073,8 +1183,11 @@ const baseStyles = StyleSheet.create({
   addOnRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   addOnButton: { borderRadius: 9, paddingHorizontal: 12, paddingVertical: 8 },
   addOnButtonText: { fontSize: 12, fontWeight: '800' },
-  orderActionsRow: { flexDirection: 'row', gap: 8, marginTop: 4 },
+  orderActionsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 },
   smallButton: { paddingVertical: 8, paddingHorizontal: 12, marginTop: 0 },
+  payOnlineButton: { backgroundColor: '#183c32', borderRadius: 11, paddingVertical: 9, paddingHorizontal: 12, alignItems: 'center', justifyContent: 'center' },
+  payOnlineButtonText: { fontSize: 13, fontWeight: '800' },
+  checkoutCard: { backgroundColor: '#fff', borderRadius: 14, borderWidth: 1, borderColor: '#dfe4db', padding: 14, gap: 8, marginTop: 4 },
   reorderLink: { fontSize: 12, fontWeight: '800', marginTop: 3 },
   total: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 },
   orderCard: { backgroundColor: '#fff', borderRadius: 16, borderWidth: 1, borderColor: '#dfe4db', padding: 16, gap: 7 },
@@ -1115,11 +1228,11 @@ function readableOn(hex: string) {
 }
 function makeBrandStyles(colors: { forest: string; accent: string; bg: string }, dark: boolean): typeof baseStyles {
   const result = { ...baseStyles };
-  const surfaces = new Set(['header', 'card', 'chip', 'nav', 'floatingNav', 'cartRow', 'orderCard', 'segment', 'pickupBox', 'addOnsBox', 'qrCard']);
+  const surfaces = new Set(['header', 'card', 'chip', 'nav', 'floatingNav', 'cartRow', 'orderCard', 'segment', 'pickupBox', 'addOnsBox', 'qrCard', 'checkoutCard']);
   const text = new Set(['title', 'qrOrderNumber', 'sectionTitle', 'itemName', 'itemDescription', 'loginTitle', 'sub', 'note', 'category', 'price', 'eyebrow', 'chipText', 'navLabel', 'navGlyph', 'label', 'segmentText']);
-  const primary = new Set(['action', 'hero', 'stepper', 'cartBar']);
+  const primary = new Set(['action', 'hero', 'stepper', 'cartBar', 'payOnlineButton']);
   const accent = new Set(['brandMark', 'chipActive', 'cartBarButton']);
-  const primaryText = new Set(['actionText', 'heroTitle', 'stepText', 'cartBarTotal']);
+  const primaryText = new Set(['actionText', 'heroTitle', 'stepText', 'cartBarTotal', 'payOnlineButtonText']);
   const accentText = new Set(['chipTextActive', 'cartBarButtonText']);
   for (const [key, original] of Object.entries(baseStyles)) {
     const style = { ...original } as Record<string, unknown>;

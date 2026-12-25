@@ -185,6 +185,43 @@ test('menu, cash payment and separate kitchen tickets', async () => {
     assert.match(studentCollectDenied.result.error, /staff/i);
     assert.equal((await call(`tickets/${paid.tickets[0].id}/collect`, 'POST', undefined, studentCollectToken)).status, 403);
     assert.equal((await call(`orders/${paid.id}/items/${first.id}/collect`, 'POST', undefined, studentCollectToken)).status, 403);
+    const otherStudentToken = (await call('students/login', 'POST', { studentId: 'STU1081', password: 'student123' })).result.token;
+    const onlineOrder = (await call('orders', 'POST', { studentId: 'STU1024', items: [{ id: first.id, quantity: 1 }] })).result;
+    assert.equal((await call(`orders/${onlineOrder.id}/pay-online`, 'POST', { method: 'UPI', upiId: 'demo@campus' })).status, 401);
+    assert.equal((await call(`orders/${onlineOrder.id}/pay-online`, 'POST', { method: 'UPI', upiId: 'demo@campus' }, otherStudentToken)).status, 403);
+    assert.equal((await call(`orders/${onlineOrder.id}/pay-online`, 'POST', { method: 'UPI', upiId: 'bad' }, studentCollectToken)).status, 400);
+    assert.equal((await call(`orders/${onlineOrder.id}/pay-online`, 'POST', { method: 'Crypto' }, studentCollectToken)).status, 400);
+    const onlinePaid = await call(`orders/${onlineOrder.id}/pay-online`, 'POST', { method: 'UPI', upiId: 'demo@campus' }, studentCollectToken);
+    assert.equal(onlinePaid.status, 200);
+    assert.equal(onlinePaid.result.payment, 'Paid');
+    assert.equal(onlinePaid.result.paymentMethod, 'UPI');
+    assert.equal(onlinePaid.result.paymentChannel, 'Online');
+    assert.equal(onlinePaid.result.paymentDetail, 'demo@campus');
+    assert.match(onlinePaid.result.transactionId, /^ONL-/);
+    assert.equal(onlinePaid.result.status, 'Preparing');
+    assert.ok(onlinePaid.result.paidAt);
+    const cashAfterOnline = await call(`orders/${onlineOrder.id}/pay`, 'POST');
+    assert.equal(cashAfterOnline.status, 200);
+    assert.equal(cashAfterOnline.result.paymentMethod, 'UPI');
+    assert.equal(cashAfterOnline.result.transactionId, onlinePaid.result.transactionId);
+    const onlineSpending = await call('students/STU1024/orders');
+    assert.ok(onlineSpending.result.orders.some(o => o.id === onlineOrder.id && o.payment === 'Paid' && o.paymentMethod === 'UPI'));
+    const cardOrder = (await call('orders', 'POST', { studentId: 'STU1024', items: [{ id: second.id, quantity: 1 }] })).result;
+    assert.equal((await call(`orders/${cardOrder.id}/pay-online`, 'POST', { method: 'Card', cardNumber: '4111 1111 1111 1111', cardName: 'Aarav Sharma', expiry: '12/20', cvv: '123' }, studentCollectToken)).status, 400);
+    assert.equal((await call(`orders/${cardOrder.id}/pay-online`, 'POST', { method: 'Card', cardNumber: '4111111111111111', cardName: 'Aarav Sharma', expiry: '12/35', cvv: '12' }, studentCollectToken)).status, 400);
+    const cardPaid = await call(`orders/${cardOrder.id}/pay-online`, 'POST', { method: 'Card', cardNumber: '4111 1111 1111 1111', cardName: 'Aarav Sharma', expiry: '12/35', cvv: '123' }, studentCollectToken);
+    assert.equal(cardPaid.status, 200);
+    assert.equal(cardPaid.result.paymentMethod, 'Card');
+    assert.equal(cardPaid.result.paymentDetail, '•••• 1111');
+    assert.equal('cardNumber' in cardPaid.result, false);
+    assert.equal('cvv' in cardPaid.result, false);
+    const stateText = JSON.stringify((await call('state')).result);
+    assert.equal(/4111|Aarav Sharma|cardNumber|cvv/i.test(stateText), false);
+    const netOrder = (await call('orders', 'POST', { studentId: 'STU1024', items: [{ id: second.id, quantity: 1 }] })).result;
+    const netPaid = await call(`orders/${netOrder.id}/pay-online`, 'POST', { method: 'NetBanking', bank: 'HDFC Bank' }, studentCollectToken);
+    assert.equal(netPaid.status, 200);
+    assert.equal(netPaid.result.paymentMethod, 'Net Banking');
+    assert.equal(netPaid.result.paymentDetail, 'HDFC Bank');
     const partial = await call(`tickets/${paid.tickets[0].id}/collect`, 'POST');
     assert.equal(partial.status, 200);
     assert.equal(partial.result.status, 'Preparing');
@@ -407,13 +444,14 @@ test('AI menu image generation builds a prompt from name and description', async
 test('end-of-day auto-close closes leftover tickets and keeps history', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'canteen-test-'));
   const first = await startServer(directory, { CANTEEN_IMAGE_API: offlineImageApi });
-  let openOrder, paidOrder, menuItem;
+  let openOrder, paidOrder, closedOnlineOrder, menuItem;
   try {
     const state = (await first.call('state')).result;
     menuItem = state.menu.find(i => i.kitchenId === 1);
     openOrder = (await first.call('orders', 'POST', { studentId: 'EOD', items: [{ id: menuItem.id, quantity: 1 }], note: 'Left open' })).result;
     paidOrder = (await first.call('orders', 'POST', { studentId: 'EOD', items: [{ id: menuItem.id, quantity: 2 }] })).result;
     assert.equal((await first.call(`orders/${paidOrder.id}/pay`, 'POST')).status, 200);
+    closedOnlineOrder = (await first.call('orders', 'POST', { studentId: 'STU1024', items: [{ id: menuItem.id, quantity: 1 }] })).result;
   } finally {
     await first.stop();
   }
@@ -424,7 +462,7 @@ test('end-of-day auto-close closes leftover tickets and keeps history', async ()
   yesterday.setHours(12, 0, 0, 0);
   const oldStamp = yesterday.toISOString();
   for (const order of saved.orders) {
-    if (order.id === openOrder.id || order.id === paidOrder.id) {
+    if (order.id === openOrder.id || order.id === paidOrder.id || order.id === closedOnlineOrder.id) {
       order.createdAt = oldStamp;
       if (order.estimatedReadyAt) order.estimatedReadyAt = new Date(yesterday.getTime() + 30 * 60000).toISOString();
     }
@@ -444,6 +482,11 @@ test('end-of-day auto-close closes leftover tickets and keeps history', async ()
     assert.equal(closedPaid.payment, 'Paid');
     assert.match(closedPaid.transactionId, /^TXN-/);
     assert.equal((await second.call(`orders/${openOrder.id}/pay`, 'POST')).status, 400);
+    const eodLogin = await second.call('students/login', 'POST', { studentId: 'STU1024', password: 'student123' });
+    assert.equal(eodLogin.status, 200);
+    const closedOnlinePay = await second.call(`orders/${closedOnlineOrder.id}/pay-online`, 'POST', { method: 'UPI', upiId: 'demo@campus' }, eodLogin.result.token);
+    assert.equal(closedOnlinePay.status, 400);
+    assert.match(closedOnlinePay.result.error, /closed/i);
     assert.equal((await second.call(`orders/${openOrder.id}/items/${menuItem.id}/prepare`, 'POST')).status, 400);
     assert.equal((await second.call(`orders/${openOrder.id}/items/${menuItem.id}/collect`, 'POST')).status, 400);
     assert.equal((await second.call(`orders/${openOrder.id}/collect`, 'POST')).status, 400);

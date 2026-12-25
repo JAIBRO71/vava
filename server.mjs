@@ -269,11 +269,30 @@ function stampCollected(order, items, staff, stamp) {
 }
 function collectOrder(order, staff = null) {
   if (order.status === 'Closed') fail('This order closed at the end of the day.');
-  if (order.payment !== 'Paid') fail('Confirm cash payment at the billing counter before handing over items.');
+  if (order.payment !== 'Paid') fail('Order payment is pending. Pay online in the student app or confirm cash at the billing counter before handing over items.');
   if (!order.tickets?.length) fail('Only kitchen orders can be collected.');
   if ((order.items || []).some(i => i.status !== 'Prepared' && i.status !== 'Collected')) fail('All items must be prepared first.');
   if (order.status === 'Collected') return order;
   stampCollected(order, order.items || [], staff, new Date().toISOString());
+  return order;
+}
+function settleOrder(order, { method, channel = 'Counter', detail = '' }) {
+  if (!order.stockReserved) {
+    for (const line of order.items) { const item = db.menu.find(i => i.id === line.id && !i.archived); if (!item || item.stock < line.quantity) fail(`${line.name} is no longer available in the requested quantity.`); }
+    for (const line of order.items) db.menu.find(i => i.id === line.id).stock -= line.quantity;
+    order.stockReserved = true;
+  }
+  for (const line of order.items) if (!line.status) line.status = 'New';
+  if (!order.tickets?.length) order.tickets = makeTickets(order.items, 'Preparing');
+  if (!order.estimatedMinutes) order.estimatedMinutes = estimateMinutes(order.items);
+  if (!order.estimatedReadyAt) order.estimatedReadyAt = new Date(Date.now() + order.estimatedMinutes * 60000).toISOString();
+  order.payment = 'Paid';
+  order.paidAt = new Date().toISOString();
+  order.transactionId = (channel === 'Online' ? 'ONL-' : 'TXN-') + randomUUID();
+  order.paymentMethod = method;
+  order.paymentChannel = channel;
+  if (detail) order.paymentDetail = detail; else delete order.paymentDetail;
+  syncOrderStatus(order);
   return order;
 }
 function localDay(value) {
@@ -602,17 +621,42 @@ async function api(req, url) {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     if (order.payment === 'Paid') return order;
     if (order.status === 'Closed') fail('This order closed at the end of the day.');
-    if (!order.stockReserved) {
-      for (const line of order.items) { const item = db.menu.find(i => i.id === line.id && !i.archived); if (!item || item.stock < line.quantity) fail(`${line.name} is no longer available in the requested quantity.`); }
-      for (const line of order.items) db.menu.find(i => i.id === line.id).stock -= line.quantity;
-      order.stockReserved = true;
-    }
-    for (const line of order.items) if (!line.status) line.status = 'New';
-    if (!order.tickets?.length) order.tickets = makeTickets(order.items, 'Preparing');
-    if (!order.estimatedMinutes) order.estimatedMinutes = estimateMinutes(order.items);
-    if (!order.estimatedReadyAt) order.estimatedReadyAt = new Date(Date.now() + order.estimatedMinutes * 60000).toISOString();
-    order.payment = 'Paid'; order.paidAt = new Date().toISOString(); order.transactionId = 'TXN-' + randomUUID(); order.paymentMethod = 'Cash';
-    syncOrderStatus(order);
+    settleOrder(order, { method: 'Cash', channel: 'Counter' });
+    await save(); return order;
+  }
+  if (parts[1] === 'orders' && parts[3] === 'pay-online' && req.method === 'POST') {
+    const auth = currentStudent(req);
+    if (!auth) fail('Student session ended. Sign in again.', 401);
+    const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
+    if (String(order.studentId || '').trim().toUpperCase() !== auth.student.id) fail('This order belongs to another student.', 403);
+    if (order.payment === 'Paid') return order;
+    if (order.status === 'Closed') fail('This order closed at the end of the day.');
+    const data = await body(req);
+    const method = String(data.method || '').trim().toLowerCase().replace(/[\s_-]/g, '');
+    let paymentMethod, detail;
+    if (method === 'upi') {
+      const upiId = String(data.upiId || '').trim();
+      if (!/^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$/.test(upiId) || upiId.length > 100) fail('Enter a valid UPI ID like name@bank.');
+      paymentMethod = 'UPI'; detail = upiId;
+    } else if (method === 'card') {
+      const digits = String(data.cardNumber || '').replace(/[\s-]/g, '');
+      const cardName = String(data.cardName || '').trim();
+      const expiry = String(data.expiry || '').trim();
+      const cvv = String(data.cvv || '').trim();
+      if (!/^\d{13,19}$/.test(digits)) fail('Enter a valid card number (13-19 digits).');
+      if (cardName.length < 2 || cardName.length > 60) fail('Enter the name on the card.');
+      const exp = /^(0[1-9]|1[0-2])\/(\d{2})$/.exec(expiry);
+      if (!exp) fail('Enter card expiry as MM/YY.');
+      const expYear = 2000 + Number(exp[2]), expMonth = Number(exp[1]), now = new Date();
+      if (expYear < now.getFullYear() || (expYear === now.getFullYear() && expMonth < now.getMonth() + 1)) fail('This card has expired.');
+      if (!/^\d{3,4}$/.test(cvv)) fail('Enter the 3 or 4 digit CVV.');
+      paymentMethod = 'Card'; detail = '•••• ' + digits.slice(-4);
+    } else if (method === 'netbanking') {
+      const bank = String(data.bank || '').trim();
+      if (bank.length < 2 || bank.length > 60) fail('Choose a bank for net banking.');
+      paymentMethod = 'Net Banking'; detail = bank;
+    } else fail('Choose UPI, card or net banking.');
+    settleOrder(order, { method: paymentMethod, channel: 'Online', detail });
     await save(); return order;
   }
   if (parts[1] === 'orders' && parts[3] === 'items' && parts[5] === 'prepare' && req.method === 'POST') {
@@ -635,7 +679,7 @@ async function api(req, url) {
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     const item = (order.items || []).find(i => i.id === parts[4]); if (!item) fail('Order item not found', 404);
     if (order.status === 'Closed') fail('This order closed at the end of the day.');
-    if (order.payment !== 'Paid') fail('Confirm cash payment at the billing counter before handing over items.');
+    if (order.payment !== 'Paid') fail('Order payment is pending. Pay online in the student app or confirm cash at the billing counter before handing over items.');
     if (item.status === 'Collected') return order;
     if (item.status !== 'Prepared') fail('This item is not ready for pickup yet.');
     const stamp = new Date().toISOString();
@@ -657,7 +701,7 @@ async function api(req, url) {
     const order = db.orders.find(o => o.tickets.some(t => t.id === parts[2])); if (!order) fail('Ticket not found', 404);
     const ticket = order.tickets.find(t => t.id === parts[2]);
     if (order.status === 'Closed' || ticket.status === 'Closed') fail('This order closed at the end of the day.');
-    if (order.payment !== 'Paid') fail('Confirm cash payment at the billing counter before handing over items.');
+    if (order.payment !== 'Paid') fail('Order payment is pending. Pay online in the student app or confirm cash at the billing counter before handing over items.');
     if (ticket.status === 'Collected') return order;
     if (ticket.status !== 'Prepared') fail('This ticket is not ready for pickup yet.');
     const ids = new Set(ticket.items.map(i => i.id));
