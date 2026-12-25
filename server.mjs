@@ -246,6 +246,36 @@ function currentStudent(req) {
 }
 function kitchenNameById(id) { return kitchens.find(k => k.id === id)?.name || 'another kitchen'; }
 function fail(message, status = 400) { throw Object.assign(new Error(message), { status }); }
+function collectionStaff(req) {
+  const token = bearerToken(req);
+  if (!token) return null;
+  const staffAuth = currentStaff(req);
+  if (staffAuth) return staffAuth.staff;
+  if (db.studentSessions?.[token]) fail('Only canteen staff can mark orders as collected.', 403);
+  fail('Session ended. Sign in again.', 401);
+}
+function stampCollected(order, items, staff, stamp) {
+  for (const item of items) {
+    if (item.status !== 'Prepared') continue;
+    item.status = 'Collected'; item.collectedAt = stamp;
+    if (staff) { item.collectedBy = staff.id; item.collectedByStaffCode = staff.staffId; item.collectedByName = staff.name; }
+  }
+  const status = syncOrderStatus(order);
+  if (staff && status === 'Collected') {
+    order.collectedBy = staff.id; order.collectedByStaffCode = staff.staffId; order.collectedByName = staff.name;
+    order.collectedAt = order.collectedAt || stamp;
+  }
+  return status;
+}
+function collectOrder(order, staff = null) {
+  if (order.status === 'Closed') fail('This order closed at the end of the day.');
+  if (order.payment !== 'Paid') fail('Confirm cash payment at the billing counter before handing over items.');
+  if (!order.tickets?.length) fail('Only kitchen orders can be collected.');
+  if ((order.items || []).some(i => i.status !== 'Prepared' && i.status !== 'Collected')) fail('All items must be prepared first.');
+  if (order.status === 'Collected') return order;
+  stampCollected(order, order.items || [], staff, new Date().toISOString());
+  return order;
+}
 function localDay(value) {
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return '';
@@ -388,6 +418,15 @@ async function api(req, url) {
     if (token && db.staffSessions?.[token]) { delete db.staffSessions[token]; await save(); }
     return { ok: true };
   }
+  if (parts[1] === 'staff' && parts[2] === 'orders' && parts[4] === 'collect' && req.method === 'POST') {
+    const auth = currentStaff(req);
+    if (!auth) fail('Staff session ended. Sign in again.', 401);
+    const order = db.orders.find(o => o.id === parts[3]); if (!order) fail('Order not found', 404);
+    if (order.status === 'Collected') return order;
+    collectOrder(order, auth.staff);
+    await save();
+    return order;
+  }
   if (parts[1] === 'staff' && parts[2] === 'tickets' && req.method === 'GET') {
     const auth = currentStaff(req);
     if (!auth) fail('Staff session ended. Sign in again.', 401);
@@ -401,10 +440,11 @@ async function api(req, url) {
         const ids = new Set((ticket.items || []).map(i => i.id));
         const items = (order.items || []).filter(i => ids.has(i.id)).map(i => ({ id: i.id, name: i.name, quantity: i.quantity, status: i.status || 'New', preparedAt: i.preparedAt || null }));
         if (!items.length) continue;
+        const canHandOver = order.payment === 'Paid' && (order.items || []).length > 0 && (order.items || []).every(i => i.status === 'Prepared' || i.status === 'Collected');
         tickets.push({
           id: ticket.id, orderId: order.id, orderNumber: order.number, studentId: order.studentId,
           status: ticket.status, payment: order.payment, createdAt: order.createdAt,
-          estimatedReadyAt: order.estimatedReadyAt || null, pickupAt: order.pickupAt || null, note: order.note || '', items
+          estimatedReadyAt: order.estimatedReadyAt || null, pickupAt: order.pickupAt || null, note: order.note || '', canHandOver, items
         });
       }
     }
@@ -591,14 +631,16 @@ async function api(req, url) {
     syncOrderStatus(order); await save(); return order;
   }
   if (parts[1] === 'orders' && parts[3] === 'items' && parts[5] === 'collect' && req.method === 'POST') {
+    const staff = collectionStaff(req);
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     const item = (order.items || []).find(i => i.id === parts[4]); if (!item) fail('Order item not found', 404);
     if (order.status === 'Closed') fail('This order closed at the end of the day.');
     if (order.payment !== 'Paid') fail('Confirm cash payment at the billing counter before handing over items.');
     if (item.status === 'Collected') return order;
     if (item.status !== 'Prepared') fail('This item is not ready for pickup yet.');
-    item.status = 'Collected'; item.collectedAt = new Date().toISOString();
-    syncOrderStatus(order); await save(); return order;
+    const stamp = new Date().toISOString();
+    stampCollected(order, [item], staff, stamp);
+    await save(); return order;
   }
   if (parts[1] === 'tickets' && parts[3] === 'prepare' && req.method === 'POST') {
     const order = db.orders.find(o => o.tickets.some(t => t.id === parts[2])); if (!order) fail('Ticket not found', 404);
@@ -611,6 +653,7 @@ async function api(req, url) {
     syncOrderStatus(order); await save(); return order;
   }
   if (parts[1] === 'tickets' && parts[3] === 'collect' && req.method === 'POST') {
+    const staff = collectionStaff(req);
     const order = db.orders.find(o => o.tickets.some(t => t.id === parts[2])); if (!order) fail('Ticket not found', 404);
     const ticket = order.tickets.find(t => t.id === parts[2]);
     if (order.status === 'Closed' || ticket.status === 'Closed') fail('This order closed at the end of the day.');
@@ -619,18 +662,15 @@ async function api(req, url) {
     if (ticket.status !== 'Prepared') fail('This ticket is not ready for pickup yet.');
     const ids = new Set(ticket.items.map(i => i.id));
     const stamp = new Date().toISOString();
-    for (const item of order.items) if (ids.has(item.id) && item.status === 'Prepared') { item.status = 'Collected'; item.collectedAt = stamp; }
-    syncOrderStatus(order); await save(); return order;
+    stampCollected(order, (order.items || []).filter(i => ids.has(i.id)), staff, stamp);
+    await save(); return order;
   }
   if (parts[1] === 'orders' && parts[3] === 'collect' && req.method === 'POST') {
+    const staff = collectionStaff(req);
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
-    if (order.status === 'Closed') fail('This order closed at the end of the day.');
-    if (order.payment !== 'Paid') fail('Confirm cash payment at the billing counter before handing over items.');
-    if (!order.tickets?.length) fail('Only kitchen orders can be collected.');
-    if ((order.items || []).some(i => i.status !== 'Prepared' && i.status !== 'Collected')) fail('All items must be prepared first.');
-    const stamp = new Date().toISOString();
-    for (const item of order.items) if (item.status === 'Prepared') { item.status = 'Collected'; item.collectedAt = stamp; }
-    syncOrderStatus(order); await save(); return order;
+    if (order.status === 'Collected') return order;
+    collectOrder(order, staff);
+    await save(); return order;
   }
   fail('Not found', 404);
 }
@@ -656,6 +696,13 @@ http.createServer(async (req, res) => {
       if (!order) fail('Paid receipt not found', 404);
       res.writeHead(200, { 'Content-Type': 'image/svg+xml' }); res.end(receiptQr(order)); return;
     }
+    if (url.pathname.startsWith('/api/pickup-qr/') && req.method === 'GET') {
+      const order = db.orders.find(o => o.id === url.pathname.split('/').at(-1));
+      if (!order) fail('Order not found', 404);
+      const cells = Array.from(toQR('canteen-pickup:' + order.id));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ orderId: order.id, size: Math.sqrt(cells.length), cells })); return;
+    }
     if (url.pathname.startsWith('/api/ticket-qr/') && req.method === 'GET') {
       const ticketId = url.pathname.split('/').at(-1);
       const order = db.orders.find(o => (o.tickets || []).some(t => t.id === ticketId));
@@ -672,10 +719,10 @@ http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'image/svg+xml' }); res.end(qrSvg('canteen-ready:' + orderId + ':' + itemId)); return;
     }
     if (url.pathname.startsWith('/api/')) {
-      const result = await api(req, url); res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+      const result = await api(req, url); res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(result)); return;
     }
     const file = files[url.pathname]; if (!file) fail('Not found', 404);
-    const content = await readFile(path.join(root, 'public', file[0])); res.writeHead(200, { 'Content-Type': file[1] }); res.end(content);
+    const content = await readFile(path.join(root, 'public', file[0])); res.writeHead(200, { 'Content-Type': file[1], 'Cache-Control': 'no-store' }); res.end(content);
   } catch (e) { res.writeHead(e.status || 500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: e.message })); }
 }).listen(Number(process.env.PORT ?? 3000), process.env.HOST || '127.0.0.1', function () {
   console.log(`Canteen Operations running at http://localhost:${this.address().port}`);

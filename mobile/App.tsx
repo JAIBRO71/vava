@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AccessibilityInfo, ActivityIndicator, Alert, Animated, AppState, BackHandler, Easing, Image, KeyboardAvoidingView, Platform, Pressable, RefreshControl, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View, useColorScheme } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, Alert, Animated, AppState, Image, KeyboardAvoidingView, Platform, Pressable, RefreshControl, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View, useColorScheme } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { GlassView, isGlassEffectAPIAvailable, isLiquidGlassAvailable } from 'expo-glass-effect';
-import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
@@ -76,7 +75,7 @@ async function notifyItemsReady(order: Order, items: OrderItem[]) {
     const names = items.map(i => i.quantity + ' × ' + i.name).join(', ');
     const allReady = order.status === 'Ready';
     const unpaid = order.payment !== 'Paid';
-    const nextStep = unpaid ? 'Pay at the billing counter, then collect your food.' : 'Show the pickup QR on your kitchen ticket to collect.';
+    const nextStep = unpaid ? 'Pay at the billing counter, then show your pickup QR to staff.' : 'Show your pickup QR in Your orders to collect.';
     await Notifications.scheduleNotificationAsync({
       content: {
         title: allReady ? 'Order #' + order.number + ' is ready' : 'Order #' + order.number + ': items ready',
@@ -190,13 +189,35 @@ function CartIcon({ active }: { active: boolean }) {
     <View style={[styles.cartWheel, { left: 21, backgroundColor: color }]} />
   </View>;
 }
-function ScanIcon({ color }: { color?: string }) {
+function QrIcon({ color }: { color?: string }) {
   const { styles, colors, mode } = useBrand();
   const iconColor = color || (mode === 'dark' ? colors.accent : colors.forest);
   return <View style={styles.scanIcon} accessibilityElementsHidden importantForAccessibility="no">
     <View style={[styles.scanCorner, styles.scanTL, { borderColor: iconColor }]} /><View style={[styles.scanCorner, styles.scanTR, { borderColor: iconColor }]} />
     <View style={[styles.scanCorner, styles.scanBL, { borderColor: iconColor }]} /><View style={[styles.scanCorner, styles.scanBR, { borderColor: iconColor }]} />
     <View style={[styles.scanLine, { backgroundColor: iconColor }]} />
+  </View>;
+}
+function PickupQr({ orderId }: { orderId: string }) {
+  const { styles, colors, mode } = useBrand();
+  const [qr, setQr] = useState<{ size: number; cells: number[] } | null>(null);
+  const [qrError, setQrError] = useState('');
+  useEffect(() => {
+    let active = true;
+    setQr(null); setQrError('');
+    api<{ size: number; cells: number[] }>('pickup-qr/' + encodeURIComponent(orderId))
+      .then(result => { if (active) setQr(result); })
+      .catch(e => { if (active) setQrError(e instanceof Error ? e.message : 'Could not load pickup QR.'); });
+    return () => { active = false; };
+  }, [orderId]);
+  if (qrError) return <Text style={styles.error}>{qrError}</Text>;
+  if (!qr) return <ActivityIndicator color={mode === 'dark' ? colors.accent : colors.forest} />;
+  const cell = Math.max(3, Math.floor(180 / (qr.size + 8)));
+  const quiet = cell * 4;
+  return <View style={[styles.qrCode, { padding: quiet }]}>
+    {Array.from({ length: qr.size }).map((_, row) => <View key={row} style={{ flexDirection: 'row' }}>
+      {qr.cells.slice(row * qr.size, (row + 1) * qr.size).map((on, col) => <View key={col} style={{ width: cell, height: cell, backgroundColor: on ? '#111111' : '#ffffff' }} />)}
+    </View>)}
   </View>;
 }
 function SettingsIcon({ active }: { active: boolean }) {
@@ -211,116 +232,6 @@ function SettingsIcon({ active }: { active: boolean }) {
     <View style={[baseStyles.sliderTrack, { top: 20, backgroundColor: color }]} />
     <View style={[baseStyles.sliderKnob, { top: 17, right: 6, borderColor: color, backgroundColor: knobBg }]} />
   </View>;
-}
-function ScanGuides({ reduced }: { reduced: boolean }) {
-  const { styles } = useBrand();
-  const sweep = useRef(new Animated.Value(0)).current;
-  useEffect(() => {
-    if (reduced) { sweep.setValue(0.5); return; }
-    sweep.setValue(0);
-    const animation = Animated.loop(Animated.sequence([
-      Animated.timing(sweep, { toValue: 1, duration: 1800, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
-      Animated.timing(sweep, { toValue: 0, duration: 1800, easing: Easing.inOut(Easing.sin), useNativeDriver: true })
-    ]));
-    animation.start();
-    return () => animation.stop();
-  }, [reduced, sweep]);
-  return <View pointerEvents="none" style={styles.scanOverlay}><View style={styles.scanTarget}>
-    <View style={[styles.targetCorner, styles.targetTL]} /><View style={[styles.targetCorner, styles.targetTR]} />
-    <View style={[styles.targetCorner, styles.targetBL]} /><View style={[styles.targetCorner, styles.targetBR]} />
-    <Animated.View style={[styles.targetGlow, { transform: [{ translateY: sweep.interpolate({ inputRange: [0, 1], outputRange: [0, 194] }) }] }]}>
-      <View style={styles.targetLine} />
-    </Animated.View>
-  </View></View>;
-}
-function PickupScanner({ studentId, onClose, onUpdated, onCollected, reducedMotion }: { studentId: string; onClose: () => void; onUpdated: (order: Order) => void; onCollected: (order: Order) => void; reducedMotion: boolean }) {
-  const { styles, mode } = useBrand();
-  const transition = useRef(new Animated.Value(reducedMotion ? 1 : 0)).current;
-  const cameraCurtain = useRef(new Animated.Value(1)).current;
-  const closing = useRef(false);
-  useEffect(() => {
-    if (reducedMotion) { transition.setValue(1); return; }
-    const animation = Animated.timing(transition, { toValue: 1, duration: 360, easing: Easing.out(Easing.cubic), useNativeDriver: true });
-    animation.start();
-    return () => animation.stop();
-  }, [reducedMotion, transition]);
-  const closeScanner = useCallback(() => {
-    if (closing.current) return;
-    closing.current = true;
-    if (reducedMotion) { onClose(); return; }
-    Animated.timing(transition, { toValue: 0, duration: 220, easing: Easing.in(Easing.cubic), useNativeDriver: true })
-      .start(({ finished }) => { if (finished) onClose(); });
-  }, [onClose, reducedMotion, transition]);
-  function revealCamera() {
-    if (reducedMotion) { cameraCurtain.setValue(0); return; }
-    Animated.timing(cameraCurtain, { toValue: 0, duration: 350, easing: Easing.out(Easing.quad), useNativeDriver: true }).start();
-  }
-  const [permission, requestPermission] = useCameraPermissions();
-  const [found, setFound] = useState<Order | null>(null);
-  const [message, setMessage] = useState('');
-  const [busy, setBusy] = useState(false);
-  const locked = useRef(false);
-  useEffect(() => {
-    if (Platform.OS !== 'android') return;
-    const subscription = BackHandler.addEventListener('hardwareBackPress', () => { closeScanner(); return true; });
-    return () => subscription.remove();
-  }, [closeScanner]);
-  async function scan(result: BarcodeScanningResult) {
-    if (locked.current) return;
-    locked.current = true; setBusy(true);
-    try {
-      const match = /^canteen-pickup:([0-9a-f-]{36})$/i.exec(result.data.trim());
-      if (!match) throw new Error('This is not a canteen pickup QR.');
-      const order = await api<Order>('orders/' + match[1]);
-      if (order.studentId !== studentId) throw new Error('This order belongs to another student.');
-      setFound(order); setMessage('');
-    } catch (e) { setMessage(e instanceof Error ? e.message : 'Could not read the order.'); }
-    finally { setBusy(false); }
-  }
-  function scanAgain() { locked.current = false; setFound(null); setMessage(''); }
-  async function collectItem(itemId: string) {
-    if (!found || busy) return;
-    setBusy(true); setMessage('');
-    try {
-      const order = await api<Order>('orders/' + found.id + '/items/' + itemId + '/collect', 'POST');
-      if (order.status === 'Collected') { onCollected(order); return; }
-      setFound(order); onUpdated(order);
-    } catch (e) { setMessage(e instanceof Error ? e.message : 'Could not update the item.'); }
-    finally { setBusy(false); }
-  }
-  return <Animated.View accessibilityViewIsModal style={[styles.scannerLayer, { opacity: transition, transform: [
-    { translateY: transition.interpolate({ inputRange: [0, 1], outputRange: [48, 0] }) },
-    { scale: transition.interpolate({ inputRange: [0, 1], outputRange: [0.98, 1] }) }
-  ] }]}><View style={styles.safe}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
-    <View style={[styles.header, styles.scanHeader]}><Pressable accessibilityRole="button" accessibilityLabel="Back to app" onPress={closeScanner} style={styles.backButton}><Text style={styles.backText}>‹ Back</Text></Pressable>
-      <Text style={styles.scanTitle}>Pickup scan</Text></View>
-    <View style={styles.scanScreen}>
-      {found ? <View style={styles.orderCard}><Text style={styles.sectionTitle}>Order #{found.number}</Text><Text style={styles.sub}>{found.status}</Text>
-        {found.items.map(item => {
-          const status = item.status || 'New';
-          const label = status === 'Collected' ? 'Picked up' : status === 'Prepared' ? 'Ready' : 'Preparing';
-          return <View key={item.id} style={styles.ticketBox}>
-            <View style={styles.total}>
-              <Text style={styles.itemName}>{item.quantity} × {item.name}</Text>
-              <Text style={styles.sub}>{label}</Text>
-            </View>
-            <Text style={styles.sub}>{kitchenLabels[item.kitchenId] || 'Kitchen ' + item.kitchenId}</Text>
-            {status === 'Prepared' && found.payment === 'Paid' && <Action title={busy ? 'Updating…' : 'Mark picked up'} disabled={busy} onPress={() => collectItem(item.id)} />}
-          </View>;
-        })}
-        {found.payment !== 'Paid' && <Text style={styles.sub}>Pay at the billing counter first, then collect your items here.</Text>}
-        <Action title="Scan again" onPress={scanAgain} /></View> :
-        message ? <View style={styles.orderCard}><Text style={styles.error}>{message}</Text><Action title="Scan again" onPress={scanAgain} /></View> :
-        !permission?.granted ? <View style={styles.orderCard}><Text style={styles.sub}>Camera access is needed to scan your pickup QR.</Text>
-          <Action title="Allow camera" onPress={() => { requestPermission().catch(() => setMessage('Camera permission is unavailable.')); }} /></View> :
-        <><View style={styles.cameraFrame}><CameraView style={styles.camera} facing="back" zoom={0} ratio="4:3" onCameraReady={revealCamera} barcodeScannerSettings={{ barcodeTypes: ['qr'] }} onBarcodeScanned={busy ? undefined : scan} />
-          <Animated.View pointerEvents="none" style={[styles.cameraCurtain, { opacity: cameraCurtain }]} />
-          <ScanGuides reduced={reducedMotion} />
-        </View>
-          <Text style={styles.sub}>Point the camera at the pickup QR on your kitchen ticket.</Text></>}
-      {found && !!message && <Text style={styles.error}>{message}</Text>}
-    </View>
-  </View></Animated.View>;
 }
 function useReducedMotion() {
   const [reduced, setReduced] = useState(true);
@@ -450,7 +361,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
   const [passwordBusy, setPasswordBusy] = useState(false);
   const [passwordError, setPasswordError] = useState('');
   const [passwordStatus, setPasswordStatus] = useState('');
-  const [scannerOpen, setScannerOpen] = useState(false);
+  const [qrOrderId, setQrOrderId] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>('menu');
   const [menu, setMenu] = useState<MenuItem[]>([]);
   const [category, setCategory] = useState('All');
@@ -716,6 +627,11 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
     for (let i = 0; i < 4; i++) slots.push(new Date(d.getTime() + i * 30 * 60000));
     return slots;
   })();
+  function openPickupQr() {
+    const active = orders.find(o => o.payment === 'Paid' && o.status !== 'Collected' && o.status !== 'Closed');
+    setTab('orders');
+    if (active) setQrOrderId(active.id);
+  }
   function selectTab(next: Tab) {
     if (next === 'menu') {
       const now = Date.now();
@@ -777,7 +693,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
   return <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
     <View style={styles.header}><View style={styles.brandHeader}>{logo ? <Image source={{ uri: logo }} style={styles.headerLogo} resizeMode="contain" /> : null}<View style={styles.flex}><Text style={styles.eyebrow}>{name.toUpperCase()}</Text><Text style={styles.title}>{tab === 'menu' ? 'Food menu' : tab === 'cart' ? 'Your cart' : tab === 'orders' ? 'Your orders' : 'Settings'}</Text></View></View>
       <View style={styles.headerActions}>
-      <Pressable accessibilityRole="button" accessibilityLabel="Scan pickup receipt" onPress={() => setScannerOpen(true)} style={[styles.avatar, { backgroundColor: headerIconBg }]}><ScanIcon color={headerIconColor} /></Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel="Show pickup QR" onPress={openPickupQr} style={[styles.avatar, { backgroundColor: headerIconBg }]}><QrIcon color={headerIconColor} /></Pressable>
       <Pressable accessibilityRole="button" accessibilityLabel="Open settings" onPress={() => setTab('settings')} style={[styles.avatar, { backgroundColor: headerIconBg }]}><Text style={[styles.avatarText, { color: headerIconColor }]}>{student?.name.split(' ').map(n => n[0]).join('').slice(0, 2)}</Text></Pressable>
       </View>
     </View>
@@ -876,14 +792,22 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
         <Text style={styles.price}>{rupees(o.total)} · {o.payment}</Text>
         {!!readyEstimate(o) && <Text style={styles.sub}>Estimated ready: {readyEstimate(o)}</Text>}
         {o.status === 'Closed' ? <Text style={styles.note}>Closed automatically at the end of the day. It stays in Transaction history.</Text> : <>
-          {o.status === 'Preparing' && !!itemNames(o, ['Prepared']) && <Text style={styles.note}>Ready now: {itemNames(o, ['Prepared'])} — {o.payment === 'Paid' ? 'scan the pickup QR on your kitchen ticket to collect.' : 'pay at the billing counter when you arrive.'}</Text>}
+          {o.status === 'Preparing' && !!itemNames(o, ['Prepared']) && <Text style={styles.note}>Ready now: {itemNames(o, ['Prepared'])} — {o.payment === 'Paid' ? 'show your pickup QR to canteen staff to collect.' : 'pay at the billing counter when you arrive.'}</Text>}
           {o.status !== 'Collected' && !!itemNames(o, ['Collected']) && <Text style={styles.note}>Picked up: {itemNames(o, ['Collected'])}</Text>}
-          {o.payment !== 'Paid' && <Text style={styles.note}>{o.status === 'Ready' ? 'Your food is ready — pay at the billing counter to collect it.' : 'Kitchen is preparing your order. Pay at the billing counter when you arrive.'}</Text>}
+          {o.payment !== 'Paid' && <Text style={styles.note}>{o.status === 'Ready' ? 'Your food is ready — pay at the billing counter and show your pickup QR to staff.' : 'Kitchen is preparing your order. Pay at the billing counter when you arrive.'}</Text>}
+          {o.status === 'Ready' && o.payment === 'Paid' && <Text style={styles.note}>Ready for pickup — show your pickup QR to canteen staff to hand over.</Text>}
         </>}
         {o.transactionId && <Text style={styles.note}>Transaction ID: {o.transactionId}</Text>}
         <View style={styles.orderActionsRow}>
           <Pressable accessibilityRole="button" onPress={() => reorder(o)} style={[styles.outlineButton, styles.smallButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}><Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Reorder</Text></Pressable>
+          {o.payment === 'Paid' && o.status !== 'Collected' && o.status !== 'Closed' && <Pressable accessibilityRole="button" onPress={() => setQrOrderId(current => current === o.id ? null : o.id)} style={[styles.outlineButton, styles.smallButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}><Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>{qrOrderId === o.id ? 'Hide pickup QR' : 'Show pickup QR'}</Text></Pressable>}
         </View>
+        {qrOrderId === o.id && o.payment === 'Paid' && o.status !== 'Collected' && o.status !== 'Closed' && <View style={styles.qrCard}>
+          <Text style={styles.qrOrderNumber}>Order #{o.number}</Text>
+          <Text style={styles.note}>Student {o.studentId} · {rupees(o.total)} · Paid</Text>
+          <PickupQr orderId={o.id} />
+          <Text style={styles.note}>Show this QR to canteen staff. Staff scan it to hand over your order and mark it collected.</Text>
+        </View>}
       </View>)}
     </ScrollView>}
     {tab === 'settings' && <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: 20 + navHeight + 16 }]}>
@@ -1023,9 +947,6 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
 
       <View style={styles.orderCard}>
         <Text style={styles.sectionTitle}>Pickup & connection</Text>
-        <Pressable accessibilityRole="button" onPress={() => setScannerOpen(true)} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}>
-          <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Scan kitchen ticket QR</Text>
-        </Pressable>
         <Pressable accessibilityRole="button" onPress={async () => {
           const granted = await ensureNotificationPermission();
           setAlertStatus(granted ? 'Order-ready alerts are on.' : 'Notifications are blocked. Allow them in your phone settings.');
@@ -1033,7 +954,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
           <Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Enable order-ready alerts</Text>
         </Pressable>
         {!!alertStatus && <Text style={styles.note}>{alertStatus}</Text>}
-        <Text style={styles.note}>Orders start preparing right away. You get an alert as soon as any item becomes ready while the app is open — pay at the billing counter, then scan the pickup QR on your kitchen ticket to collect ready items one by one.</Text>
+        <Text style={styles.note}>Orders start preparing right away. You get an alert as soon as any item becomes ready while the app is open — pay at the billing counter, then show your pickup QR in Your orders. Canteen staff scan it or tap Mark handed over to mark your order collected.</Text>
         <View style={styles.settingMeta}>
           <Text style={styles.note}>Canteen: {name}</Text>
           <Text style={styles.note}>Server: {API}</Text>
@@ -1052,11 +973,6 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
       {t === 'cart' ? <CartIcon active={tab === t} /> : t === 'settings' ? <SettingsIcon active={tab === t} /> : <Text style={[styles.navGlyph, tab === t && styles.navActive]}>{['▦','','◷',''][i]}</Text>}
       <Text style={[styles.navLabel, tab === t && styles.navActive]}>{t === 'menu' ? 'Home' : t === 'cart' && count ? 'Cart (' + count + ')' : t[0].toUpperCase() + t.slice(1)}</Text>
     </Pressable>)}</View>
-    {scannerOpen && <PickupScanner studentId={studentId} reducedMotion={reducedMotion} onClose={() => setScannerOpen(false)} onUpdated={order => {
-      setOrders(current => [order, ...current.filter(o => o.id !== order.id)]);
-    }} onCollected={order => {
-      setOrders(current => [order, ...current.filter(o => o.id !== order.id)]); setScannerOpen(false); setTab('orders');
-    }} />}
   </SafeAreaView>;
 }
 const baseStyles = StyleSheet.create({
@@ -1082,10 +998,6 @@ const baseStyles = StyleSheet.create({
   avatar: { width: 40, height: 40, borderRadius: 20, backgroundColor: '#dce9cf', alignItems: 'center', justifyContent: 'center' },
   avatarText: { color: '#274732', fontWeight: '800' },
   headerActions: { flexDirection: 'row', alignItems: 'center', gap: 9 },
-  scanHeader: { justifyContent: 'center', minHeight: 112, paddingTop: 56, paddingBottom: 16 },
-  scanTitle: { color: '#21332c', fontSize: 24, fontWeight: '800', letterSpacing: -0.8, textAlign: 'center' },
-  backButton: { position: 'absolute', left: 20, transform: [{ translateY: 10 }], paddingHorizontal: 12, paddingVertical: 9, borderRadius: 20, backgroundColor: '#dce9cf' },
-  backText: { color: '#274732', fontSize: 15, fontWeight: '700' },
   scanIcon: { width: 20, height: 20 },
   scanCorner: { position: 'absolute', width: 7, height: 7, borderColor: '#274732' },
   scanTL: { top: 0, left: 0, borderTopWidth: 4, borderLeftWidth: 2, borderTopLeftRadius: 2 },
@@ -1093,20 +1005,9 @@ const baseStyles = StyleSheet.create({
   scanBL: { bottom: 0, left: 0, borderBottomWidth: 2, borderLeftWidth: 2, borderBottomLeftRadius: 2 },
   scanBR: { bottom: 0, right: 0, borderBottomWidth: 2, borderRightWidth: 2, borderBottomRightRadius: 2 },
   scanLine: { position: 'absolute', left: 3, right: 3, top: 9, height: 2, backgroundColor: '#274732' },
-  scanScreen: { flex: 1, padding: 20, gap: 16, justifyContent: 'center' },
-  scannerLayer: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, backgroundColor: '#f5f6f1', zIndex: 10, elevation: 10 },
-  cameraFrame: { width: '100%', aspectRatio: 3 / 4, maxHeight: 450, alignSelf: 'center', borderRadius: 20, overflow: 'hidden', backgroundColor: '#183c32' },
-  cameraCurtain: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, backgroundColor: '#183c32' },
-  camera: { flex: 1 },
-  scanOverlay: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, alignItems: 'center', justifyContent: 'center' },
-  scanTarget: { width: 220, height: 220, borderRadius: 16, justifyContent: 'center' },
-  targetCorner: { position: 'absolute', width: 32, height: 32, borderColor: '#d9f28a' },
-  targetTL: { top: 0, left: 0, borderTopWidth: 4, borderLeftWidth: 4, borderTopLeftRadius: 14 },
-  targetTR: { top: 0, right: 0, borderTopWidth: 4, borderRightWidth: 4, borderTopRightRadius: 14 },
-  targetBL: { bottom: 0, left: 0, borderBottomWidth: 4, borderLeftWidth: 4, borderBottomLeftRadius: 14 },
-  targetBR: { bottom: 0, right: 0, borderBottomWidth: 4, borderRightWidth: 4, borderBottomRightRadius: 14 },
-  targetGlow: { position: 'absolute', top: 6, left: 10, right: 10, height: 12, justifyContent: 'flex-end', backgroundColor: '#d9f28a30' },
-  targetLine: { height: 2, backgroundColor: '#d9f28a', opacity: 0.95 },
+  qrCard: { backgroundColor: '#fff', borderRadius: 14, borderWidth: 1, borderColor: '#dfe4db', padding: 14, gap: 8, alignItems: 'center' },
+  qrOrderNumber: { color: '#21332c', fontSize: 21, fontWeight: '800', letterSpacing: -0.5 },
+  qrCode: { backgroundColor: '#ffffff', borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
   scroll: { padding: 16, gap: 14, paddingBottom: 28 },
   hero: { backgroundColor: '#183c32', borderRadius: 20, padding: 22, gap: 7, overflow: 'hidden' },
   heroKicker: { color: '#d9f28a', fontSize: 10, fontWeight: '800', letterSpacing: 1.8 },
@@ -1214,10 +1115,10 @@ function readableOn(hex: string) {
 }
 function makeBrandStyles(colors: { forest: string; accent: string; bg: string }, dark: boolean): typeof baseStyles {
   const result = { ...baseStyles };
-  const surfaces = new Set(['header', 'card', 'chip', 'nav', 'floatingNav', 'cartRow', 'orderCard', 'segment', 'pickupBox', 'addOnsBox']);
-  const text = new Set(['title', 'scanTitle', 'sectionTitle', 'itemName', 'itemDescription', 'loginTitle', 'sub', 'note', 'category', 'price', 'eyebrow', 'chipText', 'navLabel', 'navGlyph', 'label', 'segmentText']);
-  const primary = new Set(['action', 'hero', 'stepper', 'cartBar', 'cameraFrame', 'cameraCurtain', 'scannerLayer']);
-  const accent = new Set(['brandMark', 'chipActive', 'cartBarButton', 'targetLine', 'targetCorner']);
+  const surfaces = new Set(['header', 'card', 'chip', 'nav', 'floatingNav', 'cartRow', 'orderCard', 'segment', 'pickupBox', 'addOnsBox', 'qrCard']);
+  const text = new Set(['title', 'qrOrderNumber', 'sectionTitle', 'itemName', 'itemDescription', 'loginTitle', 'sub', 'note', 'category', 'price', 'eyebrow', 'chipText', 'navLabel', 'navGlyph', 'label', 'segmentText']);
+  const primary = new Set(['action', 'hero', 'stepper', 'cartBar']);
+  const accent = new Set(['brandMark', 'chipActive', 'cartBarButton']);
   const primaryText = new Set(['actionText', 'heroTitle', 'stepText', 'cartBarTotal']);
   const accentText = new Set(['chipTextActive', 'cartBarButtonText']);
   for (const [key, original] of Object.entries(baseStyles)) {
@@ -1226,10 +1127,10 @@ function makeBrandStyles(colors: { forest: string; accent: string; bg: string },
     if (dark && text.has(key)) style.color = ['sub', 'note', 'category', 'eyebrow', 'navLabel', 'chipText', 'segmentText', 'itemDescription'].includes(key) ? '#b7bec9' : '#f1f3f6';
     if (dark && key === 'input') { style.backgroundColor = '#25282e'; style.color = '#f1f3f6'; style.borderColor = '#41454d'; }
     if (primary.has(key)) style.backgroundColor = colors.forest;
-    if (accent.has(key)) { if ('borderColor' in style) style.borderColor = colors.accent; if (key !== 'targetCorner') style.backgroundColor = colors.accent; }
+    if (accent.has(key)) { if ('borderColor' in style) style.borderColor = colors.accent; style.backgroundColor = colors.accent; }
     if (primaryText.has(key)) style.color = readableOn(colors.forest);
     if (accentText.has(key)) style.color = readableOn(colors.accent);
-    if (key === 'safe' || key === 'scannerLayer') style.backgroundColor = colors.bg;
+    if (key === 'safe') style.backgroundColor = colors.bg;
     if (key === 'navActive' || key === 'price' && !dark) style.color = dark ? colors.accent : colors.forest;
     (result as Record<string, unknown>)[key] = style;
   }

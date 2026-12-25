@@ -7,9 +7,9 @@ import Constants from 'expo-constants';
 
 type Staff = { id: string; name: string; staffId: string; kitchenId: number; active: boolean };
 type OrderItem = { id: string; name: string; quantity: number; kitchenId: number; status?: string };
-type Order = { id: string; number: number; status: string; items: OrderItem[] };
+type Order = { id: string; number: number; studentId?: string; payment?: string; status: string; items: OrderItem[] };
 type OpenTicketItem = { id: string; name: string; quantity: number; status: string; preparedAt?: string | null };
-type OpenTicket = { id: string; orderId: string; orderNumber: number; studentId: string; status: string; payment: string; createdAt: string; estimatedReadyAt?: string | null; pickupAt?: string | null; note?: string; items: OpenTicketItem[] };
+type OpenTicket = { id: string; orderId: string; orderNumber: number; studentId: string; status: string; payment: string; createdAt: string; estimatedReadyAt?: string | null; pickupAt?: string | null; note?: string; canHandOver?: boolean; items: OpenTicketItem[] };
 type ScanBanner = { kind: 'success' | 'info' | 'error'; title: string; detail: string; meta?: string; note?: string };
 type StaffWorkEntry = { orderId: string; orderNumber: number; itemId: string; itemName: string; quantity: number; preparedAt: string; kitchenId: number };
 type WorkCounts = { orders: number; dishes: number; quantity: number };
@@ -153,8 +153,29 @@ function StaffScanner({ session, onStatsRefresh, onSessionExpired }: { session: 
     locked.current = true; setArmed(false); setBusy(true); setBanner(null);
     let delay = 2400;
     try {
-      const match = /^canteen-ready:([0-9a-f-]{36}):([^:]+)$/i.exec(result.data.trim());
-      if (!match) throw new Error('This is not a dish QR. Scan the QR printed next to a dish on the kitchen ticket.');
+      const code = result.data.trim();
+      const pickupMatch = /^canteen-pickup:([0-9a-f-]{36})$/i.exec(code);
+      if (pickupMatch) {
+        const orderId = pickupMatch[1];
+        const order = await api<Order>('orders/' + orderId, 'GET', undefined, session.token);
+        if (order.status === 'Closed') throw new Error('This order closed at the end of the day.');
+        if (order.payment !== 'Paid') throw new Error('Payment is pending. Confirm cash at the billing counter before handing over.');
+        if (order.status === 'Collected') {
+          setBanner({ kind: 'info', title: 'Order #' + order.number, detail: order.studentId || orderId, meta: 'Already collected', note: 'No changes made.' });
+          delay = 1900;
+          return;
+        }
+        const pending = order.items.filter(i => i.status !== 'Prepared' && i.status !== 'Collected');
+        if (pending.length) throw new Error('Not ready yet: ' + pending.map(i => i.quantity + ' × ' + i.name).join(', ') + '.');
+        const updated = await api<Order>('staff/orders/' + orderId + '/collect', 'POST', undefined, session.token);
+        const quantity = updated.items.reduce((n, i) => n + i.quantity, 0);
+        setBanner({ kind: 'success', title: 'Order #' + updated.number + ' handed over', detail: (updated.studentId || 'Student') + ' · ' + quantity + (quantity === 1 ? ' item' : ' items'), meta: 'Marked collected · Payment Paid', note: 'Student app updated.' });
+        delay = 2200;
+        onStatsRefresh();
+        return;
+      }
+      const match = /^canteen-ready:([0-9a-f-]{36}):([^:]+)$/i.exec(code);
+      if (!match) throw new Error('Not a canteen QR. Scan a dish QR on the ticket or a student pickup QR.');
       const orderId = match[1], itemId = decodeURIComponent(match[2]);
       const order = await api<Order>('orders/' + orderId, 'GET', undefined, session.token);
       const scanned = order.items.find(i => i.id === itemId);
@@ -173,7 +194,7 @@ function StaffScanner({ session, onStatsRefresh, onSessionExpired }: { session: 
       onStatsRefresh();
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) { onSessionExpired(e.message || 'Your staff session ended. Sign in again.'); return; }
-      setBanner({ kind: 'error', title: 'Could not mark ready', detail: e instanceof Error ? e.message : 'Could not mark the dish ready.' });
+      setBanner({ kind: 'error', title: 'Scan not completed', detail: e instanceof Error ? e.message : 'Could not complete this scan.' });
       delay = 2800;
     } finally {
       setBusy(false);
@@ -181,7 +202,7 @@ function StaffScanner({ session, onStatsRefresh, onSessionExpired }: { session: 
     }
   }
   if (!permission?.granted) return <View style={styles.resultCard}>
-    <Text style={styles.sub}>Camera access is needed to scan dish QRs. Once allowed, the scanner stays live while this screen is open.</Text>
+    <Text style={styles.sub}>Camera access is needed to scan dish and student pickup QRs. Once allowed, the scanner stays live while this screen is open.</Text>
     {banner?.kind === 'error' && <Text style={styles.error}>{banner.detail}</Text>}
     <Action title="Allow camera" onPress={() => { requestPermission().catch(() => setBanner({ kind: 'error', title: 'Camera unavailable', detail: 'Camera permission is unavailable.' })); }} />
   </View>;
@@ -197,7 +218,7 @@ function StaffScanner({ session, onStatsRefresh, onSessionExpired }: { session: 
         {!!banner.note && <Text style={styles.scanBannerNote}>{banner.note}</Text>}
       </View>}
     </View>
-    <Text style={styles.note}>{banner ? 'Camera stays live — the next dish will be accepted automatically.' : 'Point the camera at the QR next to a dish on the kitchen ticket. Only that dish is marked ready.'}</Text>
+    <Text style={styles.note}>{banner ? 'Camera stays live — the next QR will be accepted automatically.' : 'Scan a dish QR on the kitchen ticket to mark it ready, or scan a student pickup QR to hand over a paid, ready order.'}</Text>
   </View>;
 }
 function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSession | null; refreshBrand: () => Promise<void> }) {
@@ -210,13 +231,15 @@ function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSess
   const [refreshing, setRefreshing] = useState(false);
   const [tickets, setTickets] = useState<OpenTicket[]>([]);
   const [ticketsError, setTicketsError] = useState('');
+  const [handOverId, setHandOverId] = useState('');
+  const [ticketActionError, setTicketActionError] = useState('');
   const sessionToken = session?.token || '';
   const persist = useCallback((next: StaffSession | null) => {
     setSession(next);
     if (next) AsyncStorage.setItem(STAFF_SESSION_KEY, JSON.stringify(next)).catch(() => {});
     else AsyncStorage.removeItem(STAFF_SESSION_KEY).catch(() => {});
   }, []);
-  const clearSession = useCallback((message = '') => { persist(null); setLoginError(message); setPin(''); setTickets([]); setTicketsError(''); }, [persist]);
+  const clearSession = useCallback((message = '') => { persist(null); setLoginError(message); setPin(''); setTickets([]); setTicketsError(''); setTicketActionError(''); setHandOverId(''); }, [persist]);
   const refreshMe = useCallback(async (token: string) => {
     try {
       const result = await api<{ staff: Staff; stats: StaffStats }>('staff/me', 'GET', undefined, token);
@@ -269,13 +292,24 @@ function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSess
     try { await Promise.all([refreshMe(session.token), refreshTickets(session.token), refreshBrand().catch(() => {})]); }
     finally { setRefreshing(false); }
   }
+  async function handOver(orderId: string) {
+    if (!session || handOverId) return;
+    setHandOverId(orderId); setTicketActionError('');
+    try {
+      await api<Order>('staff/orders/' + orderId + '/collect', 'POST', undefined, session.token);
+      await Promise.all([refreshMe(session.token), refreshTickets(session.token)]);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) clearSession(e.message || 'Your staff session ended. Sign in again.');
+      else setTicketActionError(e instanceof Error ? e.message : 'Could not hand over the order.');
+    } finally { setHandOverId(''); }
+  }
   if (!session) return <SafeAreaView style={[styles.safe, { backgroundColor: colors.bg }]}><StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
     <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.flex}>
       <ScrollView contentContainerStyle={styles.login} keyboardShouldPersistTaps="handled">
         <View style={[styles.brandMark, { backgroundColor: colors.accent }]}>{logo ? <Image source={{ uri: logo }} style={styles.brandLogo} resizeMode="contain" /> : <Text style={styles.brandEmoji}>🍽️</Text>}</View>
         <Text style={styles.eyebrow}>{name.toUpperCase()}</Text>
-        <Text style={styles.loginTitle}>Staff kitchen scanner</Text>
-        <Text style={styles.sub}>Sign in with your staff account to mark dishes ready.</Text>
+        <Text style={styles.loginTitle}>Staff scanner</Text>
+        <Text style={styles.sub}>Sign in to mark kitchen dishes ready and hand over paid orders.</Text>
         <Text style={styles.label}>Staff ID</Text>
         <TextInput value={entryId} onChangeText={setEntryId} autoCapitalize="characters" autoCorrect={false} placeholder="e.g. STF101" placeholderTextColor="#89988e" style={styles.input} maxLength={20} />
         <Text style={styles.label}>PIN</Text>
@@ -285,7 +319,7 @@ function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSess
         <View style={styles.demoBox}>
           <Text style={styles.demoTitle}>Demo staff accounts</Text>
           {sampleAccounts.map(([id, demoPin, kitchen]) => <Text key={id} style={styles.demoLine}>{id} / {demoPin} · {kitchen}</Text>)}
-          <Text style={styles.note}>Create, edit or deactivate staff accounts in the dashboard Settings.</Text>
+          <Text style={styles.note}>Create, edit or deactivate staff accounts in the dashboard Settings. Any active staff account can hand over a paid, ready order.</Text>
         </View>
         <Text style={styles.note}>Server: {API}</Text>
       </ScrollView>
@@ -309,13 +343,14 @@ function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSess
           <Text style={styles.sub}>{session.staff.staffId} · {kitchenLabel(session.staff.kitchenId)} kitchen</Text>
         </View>
       </View>
-      <Text style={styles.note}>You can only mark ready dishes assigned to {kitchenLabel(session.staff.kitchenId)}. Scan the QR next to each dish on the printed kitchen ticket.</Text>
+      <Text style={styles.note}>You can only mark ready dishes assigned to {kitchenLabel(session.staff.kitchenId)}. Any active staff account can scan a student pickup QR or tap Mark handed over for a paid, fully ready order.</Text>
       <StaffScanner session={session} onStatsRefresh={() => { refreshMe(session.token); refreshTickets(session.token); }} onSessionExpired={message => clearSession(message)} />
       <View style={styles.card}>
         <View style={styles.ticketBoardHead}>
           <View style={styles.flex}><Text style={styles.cardTitle}>Open kitchen tickets</Text><Text style={styles.note}>{kitchenLabel(session.staff.kitchenId)} · {tickets.length} open · today only</Text></View>
         </View>
         {!!ticketsError && <Text style={styles.error}>{ticketsError}</Text>}
+        {!!ticketActionError && <Text style={styles.error}>{ticketActionError}</Text>}
         {tickets.length ? tickets.map(ticket => <View key={ticket.id} style={[styles.openTicket, { borderTopColor: mode === 'dark' ? '#3a3f48' : '#e5eae0' }]}>
           <View style={styles.openTicketHead}>
             <Text style={styles.recentTitle}>#{ticket.orderNumber} · Opened {clockTime(ticket.createdAt)} · waiting {waitingLabel(ticket.createdAt)}</Text>
@@ -324,6 +359,9 @@ function StaffGate({ initialSession, refreshBrand }: { initialSession: StaffSess
           <Text style={styles.recentMeta}>Student {ticket.studentId}{ticket.pickupAt ? ' · Pickup ' + clockTime(ticket.pickupAt) : ''}{ticket.payment !== 'Paid' ? ' · Payment pending' : ''}</Text>
           {!!ticket.note && <Text style={styles.ticketNote}>Note: {ticket.note}</Text>}
           {ticket.items.map(item => <Text key={item.id} style={styles.ticketItemLine}>{item.quantity} × {item.name} · {itemStatusLabel(item.status)}</Text>)}
+          {ticket.canHandOver && <Pressable accessibilityRole="button" disabled={!!handOverId} onPress={() => handOver(ticket.orderId)} style={[styles.handoverButton, { backgroundColor: colors.forest }, !!handOverId && styles.disabled]}>
+            <Text style={[styles.handoverButtonText, { color: readableOn(colors.forest) }]}>{handOverId === ticket.orderId ? 'Marking collected…' : 'Mark handed over'}</Text>
+          </Pressable>}
         </View>) : <Text style={styles.sub}>No open tickets for {kitchenLabel(session.staff.kitchenId)} right now.</Text>}
       </View>
       <View style={styles.card}>
@@ -446,6 +484,8 @@ const baseStyles = StyleSheet.create({
   ticketBadgeText: { fontSize: 10, fontWeight: '800' },
   ticketNote: { color: '#815816', backgroundColor: '#fff0d4', borderRadius: 8, paddingHorizontal: 8, paddingVertical: 5, fontSize: 12, fontWeight: '600' },
   ticketItemLine: { color: '#435349', fontSize: 13, fontWeight: '600' },
+  handoverButton: { backgroundColor: '#183c32', borderRadius: 11, paddingVertical: 10, paddingHorizontal: 12, alignItems: 'center', marginTop: 6 },
+  handoverButtonText: { fontSize: 13, fontWeight: '800' },
   demoBox: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#dfe4db', borderRadius: 14, padding: 13, gap: 4, marginTop: 8 },
   demoTitle: { color: '#21332c', fontSize: 14, fontWeight: '800' },
   demoLine: { color: '#435349', fontSize: 13, fontWeight: '600' }

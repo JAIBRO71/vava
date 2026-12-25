@@ -4,7 +4,7 @@ A local campus canteen prototype with three parts:
 
 - a canteen operations dashboard (Node.js HTTP server + vanilla HTML/CSS/JS)
 - an Expo student app in `mobile/` (Android and iOS)
-- a separate Expo staff app in `staff-app/` for kitchen staff login, dish QR scanning and personal work counts
+- a separate Expo staff app in `staff-app/` for kitchen staff login, dish/pickup QR scanning, order handover and personal work counts
 
 Everything runs on one computer and stores data in local JSON files. There is no cloud service or external database.
 
@@ -15,7 +15,7 @@ Everything runs on one computer and stores data in local JSON files. There is no
 - Menu and stock management, including item descriptions, photos and kitchen assignment
 - AI food photos: **Generate AI image** in the item editor builds a prompt from the item name + description and fetches a photo from a free online image generator (needs internet; a clear error shows when offline or unavailable). Manual JPG/PNG/WebP upload remains the fallback
 - Cash billing counter and paid receipts: orders are sent to kitchens immediately when placed, and cash payment is confirmed separately when the student arrives
-- Separate kitchen tickets, with each dish on a ticket able to be marked ready individually (even before payment); an order becomes ready once every item is prepared, and each prepared item can be collected on its own from the student app after payment; printing a kitchen ticket outputs date/time, the order number, order notes/pickup time if present, and each item with its own dish QR (staff scan it in the staff app to mark that dish ready), then the student pickup QR code at the end (billing receipts print without a QR)
+- Separate kitchen tickets, with each dish on a ticket able to be marked ready individually (even before payment); an order becomes ready once every item is prepared, and collection is staff-only: staff scan the student pickup QR or tap **Mark handed over** at the counter once the order is paid and ready. Printing a kitchen ticket outputs date/time, the order number, order notes/pickup time if present, and each item with its own dish QR (staff scan it in the staff app to mark that dish ready), then the student pickup QR code at the end (billing receipts print without a QR)
 - Estimated ready times based on how long recent orders from the same kitchen took around the same time of day (last 30 days, ±60 minutes), falling back to that kitchen's 30-day average, then to queue length
 - Staff accounts in Settings: add/edit/deactivate staff, assign each to one kitchen, set or reset a 4–6 digit PIN
 - Overview "Staff work today" table and Settings staff list showing each person's orders worked, dishes ready and total quantity (today and all time), with today's paid billing count for comparison
@@ -28,12 +28,12 @@ Everything runs on one computer and stores data in local JSON files. There is no
 **Student app**
 
 - Student sign-in with Student ID + password (demo IDs from `fixtures/students.json`, locally stored salted scrypt password hashes, ready to swap for a college database later); the signed-in session is saved on the device and restored on launch, so students stay logged in until they use Switch student ID
-- Themed home screen with decorative shapes drawn from the dashboard theme palette, green scan/profile header buttons, menu descriptions, search, categories, favourites (saved per student on the device, retry with `♥ Favourites`), and cart
+- Themed home screen with decorative shapes drawn from the dashboard theme palette, themed pickup-QR/profile header buttons, menu descriptions, search, categories, favourites (saved per student on the device, retry with `♥ Favourites`), and cart
 - Richer cart: order notes/instructions, pickup time choice (ASAP or a later half-hour slot), Clear cart button, suggested add-ons ("Goes well with" items, preferring other kitchens), and Reorder from past orders/Transaction history
 - Order-ahead checkout: placing an order reserves stock and sends tickets to the kitchens immediately (with note and pickup time); the student pays cash at the billing counter when they arrive
 - Live order status polling with an estimated ready time; the Orders tab shows every order placed that calendar day, starts fresh (empty) on the next day, and can be filtered by status (Pending, Preparing, Ready, Collected); orders auto-closed at end of day show as `Closed` and stay in Transaction history
 - Local notification as soon as any item becomes Prepared while the app is open, even before payment (already-prepared items on first load do not notify)
-- Pickup QR scanner using the phone camera to collect each ready item individually after payment; the order becomes Collected once every item is picked up
+- Pickup QR in **Your orders**: paid, uncollected orders have a **Show pickup QR** button (also reachable from the header QR button) plus the order number to show canteen staff at handover. Students no longer scan or mark orders collected themselves — staff scan the pickup QR or tap **Mark handed over** in the staff app/dashboard, and the order becomes Collected only when every item is handed over
 - Transaction history with Today, 7 days, 30 days, All time, and custom date ranges
 - Change password in Settings (at least 6 characters; signs out other devices while keeping this phone signed in)
 - Display mode (System / Light / Dark) that is remembered on the device across restarts
@@ -43,8 +43,8 @@ Everything runs on one computer and stores data in local JSON files. There is no
 **Staff app (`staff-app/`)**
 
 - Staff sign-in with Staff ID + PIN (accounts managed in dashboard Settings); the session is remembered on the device until Log out
-- Continuous kitchen-scoped dish scanner: the camera stays live whenever the scanner is open; each scan shows a short auto-dismissing result banner (colour-coded success/info/error), then automatically re-arms for the next dish without a "Scan again" screen. Dishes from another kitchen or already-ready dishes are rejected/not double-counted
-- **Open kitchen tickets** list for the staff member's assigned kitchen (today only): order number, student, pickup/payment status, order note, items with quantity/status, and waiting time; refreshes with the work stats and pull-to-refresh
+- Continuous scanner: the camera stays live whenever the scanner is open; each scan shows a short auto-dismissing result banner (colour-coded success/info/error), then automatically re-arms without a "Scan again" screen. Dish QRs are kitchen-scoped and mark that dish ready (another kitchen's dish or an already-ready dish is rejected/not double-counted). Student pickup QRs (`canteen-pickup:<orderId>`) hand over a paid, fully ready order from any active staff account and mark it Collected
+- **Open kitchen tickets** list for the staff member's assigned kitchen (today only): order number, student, pickup/payment status, order note, items with quantity/status, waiting time, and a **Mark handed over** button when the whole order is paid and all items are ready; refreshes with the work stats and pull-to-refresh
 - "Your work today" counts for the signed-in person: orders worked, dishes marked ready, total quantity, recent scans, and all-time totals — for comparison with the billing system
 - Dashboard branding and theme colours are read from the same dashboard settings
 
@@ -116,7 +116,7 @@ Seeded on first run (and when an existing data file is migrated):
 | `STF103` | `3333` | Snacks |
 | `STF104` | `4444` | Beverages |
 
-Add, edit, reset PIN or deactivate staff in dashboard **Settings → Staff accounts**. Each account is assigned to one kitchen and can only mark that kitchen's dishes ready. Each successful dish scan is recorded against the signed-in staff member (orders worked = distinct orders, dishes = item lines marked ready, quantity = sum of quantities).
+Add, edit, reset PIN or deactivate staff in dashboard **Settings → Staff accounts**. Each account is assigned to one kitchen and can only mark that kitchen's dishes ready; any active staff account can scan a student pickup QR or tap **Mark handed over** to collect a paid, fully ready order. Each successful dish scan is recorded against the signed-in staff member (orders worked = distinct orders, dishes = item lines marked ready, quantity = sum of quantities).
 
 ## Try the workflow
 
@@ -124,7 +124,7 @@ Add, edit, reset PIN or deactivate staff in dashboard **Settings → Staff accou
 2. Place an order from the student app (or **Billing counter**). Stock is reserved and one kitchen ticket per kitchen appears immediately, before payment.
 3. Print the kitchen ticket from **Kitchen tickets**. Each dish prints with its own QR; staff sign in to the separate **Canteen Staff** app with their Staff ID + PIN and scan a dish QR to mark that dish ready (you can also mark items ready on the dashboard; tickets with multiple dishes also offer **Mark all ready**). The student is notified as soon as each item is ready; when all items are prepared, the order becomes ready for collection. Staff see their own orders/dishes counts in the app, and the dashboard Overview shows **Staff work today** next to today's paid billing count.
 4. When the student arrives, open the order at **Billing counter** and confirm cash received, then print the paid receipt or a kitchen ticket (kitchen tickets include the pickup QR at the end; paid receipts do not).
-5. In the student app, open the pickup scanner and scan the pickup QR printed on the kitchen ticket to mark each ready item picked up after paying.
+5. Hand over the order: counter staff scan the student's pickup QR (student app → **Your orders → Show pickup QR**, or the QR printed on the kitchen ticket) in the staff app, or tap **Mark handed over** in the staff app open tickets / dashboard order modal. The order becomes Collected; the student app cannot mark orders collected itself.
 6. In **Settings**, choose a theme and seasonal packs; the dashboard and student app update independently of each other's display mode.
 
 Printing uses the browser print dialog. Automatic printer routing is not implemented.
@@ -135,7 +135,7 @@ Printing uses the browser print dialog. Automatic printer routing is not impleme
 npm test
 ```
 
-The test uses a temporary data directory and verifies settings, preferences, student login/password change/session persistence, orders (including notes and pickup times), historical estimates, spending history, pickup and dish QR codes, staff login/PIN, kitchen-scoped scanning, open staff tickets, work counts, menu descriptions, AI image generation (mocked endpoint + offline error), end-of-day auto-close, and menu validation.
+The test uses a temporary data directory and verifies settings, preferences, student login/password change/session persistence, orders (including notes and pickup times), historical estimates, spending history, pickup and dish QR codes, staff login/PIN, kitchen-scoped scanning, open staff tickets, staff-only handover/collection, work counts, menu descriptions, AI image generation (mocked endpoint + offline error), end-of-day auto-close, and menu validation.
 
 Type-check the apps:
 
@@ -157,14 +157,14 @@ This is a single-computer prototype. It intentionally does not include:
 - Automatic printer routing or kitchen printer integration
 - Push notifications
 
-The pickup QR flow (QR printed on kitchen tickets plus phone scanner) is implemented.
+The pickup QR flow (QR on kitchen tickets and in the student app, scanned by staff to hand over) is implemented; the dashboard stays an unauthenticated local fallback.
 
 ## Layout
 
 - `server.mjs` — HTTP API, order processing, and local persistence
 - `public/` — dashboard screens and styles
 - `mobile/` — Expo student app
-- `staff-app/` — Expo kitchen staff app (login, dish QR scan, personal work counts)
+- `staff-app/` — Expo kitchen staff app (login, dish/pickup QR scan, handover, personal work counts)
 - `fixtures/students.json` — demo student directory
 - `tests/` — integration checks
 - `data/` — local data store (gitignored)
