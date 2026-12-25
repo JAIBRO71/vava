@@ -6,7 +6,7 @@ A local campus canteen prototype with three parts:
 - an Expo student app in `mobile/` (Android and iOS)
 - a separate Expo staff app in `staff-app/` for kitchen staff login, dish/pickup QR scanning, order handover and personal work counts
 
-Everything runs on one computer and stores data in local JSON files. There is no cloud service or external database.
+Everything runs on one computer and stores data in local JSON files. There is no external database. Optional online payments use Stripe Checkout in **test/sandbox mode** (only when `STRIPE_SECRET_KEY` is configured); the rest of the app stays local.
 
 ## What works
 
@@ -30,10 +30,10 @@ Everything runs on one computer and stores data in local JSON files. There is no
 - Student sign-in with Student ID + password (demo IDs from `fixtures/students.json`, locally stored salted scrypt password hashes, ready to swap for a college database later); the signed-in session is saved on the device and restored on launch, so students stay logged in until they use Switch student ID
 - Themed home screen with decorative shapes drawn from the dashboard theme palette, themed pickup-QR/profile header buttons, menu descriptions, search, categories, favourites (saved per student on the device, retry with `♥ Favourites`), and cart
 - Richer cart: order notes/instructions, pickup time choice (ASAP or a later half-hour slot), Clear cart button, suggested add-ons ("Goes well with" items, preferring other kitchens), and Reorder from past orders/Transaction history
-- Order-ahead checkout: placing an order reserves stock and sends tickets to the kitchens immediately (with note and pickup time); choose **Pay at counter** or **Pay online** at checkout. Unpaid orders in the Orders tab have a **Pay online** button with demo UPI, card or net banking payment (no real money is charged; only the last 4 card digits are saved — full card details/CVV are never stored). Students can also pay cash at the billing counter when they arrive
+- Order-ahead checkout: placing an order reserves stock and sends tickets to the kitchens immediately (with note and pickup time); choose **Pay at counter** or **Pay online** at checkout. Unpaid orders in the Orders tab have a **Pay online** button. When the server has Stripe test keys, **Continue to Stripe Checkout** opens Stripe's hosted checkout in an in-app WebView (card / UPI / net banking per your Stripe Dashboard; test mode uses no real money, and card details never touch the app or canteen server). Without Stripe keys, a local demo UPI/card/net-banking form is available offline (only the last 4 card digits are saved). Students can also pay cash at the billing counter when they arrive
 - Live order status polling with an estimated ready time; the Orders tab shows every order placed that calendar day, starts fresh (empty) on the next day, and can be filtered by status (Pending, Preparing, Ready, Collected); orders auto-closed at end of day show as `Closed` and stay in Transaction history
 - Local notification as soon as any item becomes Prepared while the app is open, even before payment (already-prepared items on first load do not notify)
-- Pickup QR in **Your orders**: paid, uncollected orders have a **Show pickup QR** button (also reachable from the header QR button) plus the order number to show canteen staff at handover. Students no longer scan or mark orders collected themselves — staff scan the pickup QR or tap **Mark handed over** in the staff app/dashboard, and the order becomes Collected only when every item is handed over
+- Pickup QR in **Your orders**: paid, uncollected orders have a **Show pickup QR** button plus the order number to show canteen staff at handover. Students do not scan or mark orders collected themselves — staff scan the pickup QR or tap **Mark handed over** in the staff app/dashboard, and the order becomes Collected only when every item is handed over
 - Transaction history with Today, 7 days, 30 days, All time, and custom date ranges
 - Change password in Settings (at least 6 characters; signs out other devices while keeping this phone signed in)
 - Display mode (System / Light / Dark) that is remembered on the device across restarts
@@ -65,6 +65,11 @@ Environment variables:
 - `HOST` — defaults to `127.0.0.1` (loopback only)
 - `CANTEEN_DATA_DIR` — data directory, defaults to `data/`
 - `CANTEEN_IMAGE_API` — base URL for the free AI food-image generator, defaults to `https://image.pollinations.ai/prompt` (override for testing or another compatible endpoint)
+- `STRIPE_SECRET_KEY` — Stripe **test mode** secret key (`sk_test_…`). When set, online payments use Stripe Checkout sandbox; when empty, the offline demo online-payment form is used. Keep it server-side only (never in the mobile app or git); root `.env.local` is loaded automatically and is gitignored
+- `STRIPE_WEBHOOK_SECRET` — optional Stripe webhook signing secret (`whsec_…`) for `POST /api/stripe/webhook`; needed for `stripe listen` or a deployed webhook endpoint
+- `STRIPE_CURRENCY` — three-letter currency for Checkout, defaults to `inr`
+- `PUBLIC_BASE_URL` — optional public/HTTPS base URL used for Stripe return links; defaults to the request Host (e.g. `http://<PC-LAN-IP>:3001`), which is fine in test mode
+- `STRIPE_API_BASE` — internal override for the Stripe API base URL (used by tests; leave unset normally)
 
 To let a phone reach the backend, bind to all interfaces on a fixed port:
 
@@ -93,7 +98,37 @@ Open the project in Expo Go by scanning the QR code, or by entering `exp://<PC-L
 
 Try `STU1024`, `STU1081`, `STU1036`, or `STU1102` with the default password `student123`. Student accounts are seeded and migrated into `db.studentAccounts` with salted scrypt password hashes; sessions are saved in `db.studentSessions` and remembered on the phone with AsyncStorage key `campus-canteen.last-student.v1`. Passwords can be changed from the student app's Settings. The college database link can later replace the local directory + credential store.
 
-**Demo online payment:** in the student app's Orders tab, tap **Pay online** on an unpaid order. Any valid-looking UPI ID (e.g. `demo@campus`), demo card `4111 1111 1111 1111` with a future expiry (`MM/YY`) and any 3–4 digit CVV, or a net-banking bank choice will succeed. This is an offline demo — no money moves and no real gateway is contacted.
+### Online payments — Stripe sandbox (test mode)
+
+1. Create a Stripe account (or use an existing one) at `dashboard.stripe.com` and switch the Dashboard to **Test mode**.
+2. Open **Developers → API keys** and copy the **Secret key** (`sk_test_…`). Only the secret key is needed — the app uses Stripe's hosted Checkout page, not Stripe.js/Elements.
+3. Put it in a root `.env.local` file (gitignored) next to `server.mjs`:
+
+   ```powershell
+   # D:\fsd project\.env.local
+   STRIPE_SECRET_KEY=sk_test_your_key_here
+   STRIPE_WEBHOOK_SECRET=whsec_your_webhook_secret_here   # optional, see below
+   ```
+
+   Or set `$env:STRIPE_SECRET_KEY='sk_test_…'` before starting the server. Restart `node server.mjs` after changing it.
+4. Confirm `http://localhost:3001/api/payments/config` returns `provider: "stripe"` and `testMode: true`.
+5. In the student app, tap **Pay online** on an unpaid order → **Continue to Stripe Checkout**. The hosted checkout opens inside the app; the order is marked Paid when Stripe confirms payment (the app verifies on return, and the webhook can settle it in the background).
+
+The phone and PC need internet access for Stripe Checkout (the rest of the canteen app stays local). Use Stripe's test payment methods in test mode — no real money moves:
+
+- **Card:** `4242 4242 4242 4242`, any future expiry (e.g. `12/34`), any 3-digit CVC, any postal code. `4000 0025 0000 3155` triggers 3D Secure authentication; `4000 0000 0000 9995` is declined.
+- **UPI / net banking:** these appear on Stripe Checkout only if enabled for your Stripe account/Dashboard; enable the payment methods you want in Stripe Dashboard → Payment methods.
+- After paying, Stripe returns to `GET /api/payments/stripe/return`, which the app intercepts to verify the session and show the pickup QR. If you open the return URL in a browser, it just asks you to go back to the app.
+
+**Optional webhook (recommended):** with the [Stripe CLI](https://docs.stripe.com/stripe-cli) running on the PC:
+
+```powershell
+stripe listen --forward-to localhost:3001/api/stripe/webhook
+```
+
+Copy the printed `whsec_…` into `STRIPE_WEBHOOK_SECRET` in `.env.local` and restart the server. The webhook verifies the `Stripe-Signature` header and settles paid orders even if the app closes before returning. For deployment, add the public HTTPS webhook URL in Stripe Dashboard and set `PUBLIC_BASE_URL` to your HTTPS origin (live mode requires HTTPS).
+
+**Offline demo fallback:** if `STRIPE_SECRET_KEY` is not set, tap **Pay online** in the student app's Orders tab. Any valid-looking UPI ID (e.g. `demo@campus`), demo card `4111 1111 1111 1111` with a future expiry (`MM/YY`) and any 3–4 digit CVV, or a net-banking bank choice will succeed. This is an offline demo — no money moves and no real gateway is contacted; when Stripe is configured this demo endpoint is disabled.
 
 ## Staff app
 
@@ -137,7 +172,7 @@ Printing uses the browser print dialog. Automatic printer routing is not impleme
 npm test
 ```
 
-The test uses a temporary data directory and verifies settings, preferences, student login/password change/session persistence, orders (including notes and pickup times), cash and online payment (UPI/card/net banking, ownership, validation, masked card storage, idempotency, closed-order rejection), historical estimates, spending history, pickup and dish QR codes, staff login/PIN, kitchen-scoped scanning, open staff tickets, staff-only handover/collection, work counts, menu descriptions, AI image generation (mocked endpoint + offline error), end-of-day auto-close, and menu validation.
+The test uses a temporary data directory and verifies settings, preferences, student login/password change/session persistence, orders (including notes and pickup times), cash and demo online payment (UPI/card/net banking, ownership, validation, masked card storage, idempotency, closed-order rejection), Stripe Checkout sandbox flow against a mocked Stripe API (session creation parameters, ownership, unpaid rejection, verification, masked card summary, idempotent re-verify, signed webhook settlement, invalid/stale signature rejection, API error handling), historical estimates, spending history, pickup and dish QR codes, staff login/PIN, kitchen-scoped scanning, open staff tickets, staff-only handover/collection, work counts, menu descriptions, AI image generation (mocked endpoint + offline error), end-of-day auto-close, and menu validation.
 
 Type-check the apps:
 
@@ -154,7 +189,7 @@ npx tsc --noEmit
 This is a single-computer prototype. It intentionally does not include:
 
 - Cloud/college-database authentication yet — students use local salted password credentials seeded for demo IDs, staff use local PIN accounts, and dashboard endpoints are unauthenticated (the credential boundary is ready to swap for the college database later)
-- A real payment gateway — online payments in the student app are a local demo (validated UPI/card/net-banking details only; no money moves, and raw card numbers/CVVs are never stored). Cash at the counter remains supported
+- Live payment gateway activation — Stripe Checkout is integrated in **test/sandbox mode** (test keys only; no real money moves and live payments require live keys, a public HTTPS URL and Stripe account activation). Without Stripe keys, online payments fall back to the local demo form. Cash at the counter remains supported
 - A shared/cloud database (data is local JSON; a move to Supabase PostgreSQL is possible later)
 - Automatic printer routing or kitchen printer integration
 - Push notifications

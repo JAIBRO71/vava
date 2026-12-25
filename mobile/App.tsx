@@ -1,16 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AccessibilityInfo, ActivityIndicator, Alert, Animated, AppState, Image, KeyboardAvoidingView, Platform, Pressable, RefreshControl, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View, useColorScheme } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, Alert, Animated, AppState, Image, KeyboardAvoidingView, Modal, Platform, Pressable, RefreshControl, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View, useColorScheme } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { GlassView, isGlassEffectAPIAvailable, isLiquidGlassAvailable } from 'expo-glass-effect';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
+import { WebView } from 'react-native-webview';
 
 type MenuItem = { id: string; name: string; description?: string; price: number; stock: number; category: string; kitchenId: number; image?: string };
 type OrderItem = MenuItem & { quantity: number; status?: string };
 type OrderTicket = { id: string; kitchenId: number; status: string; items: OrderItem[] };
 type Order = { id: string; number: number; studentId: string; total: number; payment: string; paymentMethod?: string; paymentDetail?: string; paymentChannel?: string; transactionId?: string; status: string; createdAt?: string; paidAt?: string; closedAt?: string; note?: string; pickupAt?: string; estimatedMinutes?: number; estimatedReadyAt?: string; items: OrderItem[]; tickets?: OrderTicket[] };
 type OnlinePayMethod = 'UPI' | 'Card' | 'NetBanking';
+type PaymentConfig = { provider: 'stripe' | 'demo'; stripeEnabled: boolean; currency: string; testMode: boolean; webhookConfigured: boolean };
+type StripeStartResult = { provider: 'stripe'; sessionId: string; url: string; orderId: string; testMode: boolean } | { alreadyPaid: true; order: Order };
 type SpendingRange = 'today' | '7d' | '30d' | 'all' | 'custom';
 type SpendingData = { studentId: string; from: string | null; to: string | null; orders: Order[]; summary: { totalSpent: number; pendingTotal: number; paidCount: number; pendingCount: number; itemCount: number } };
 type DemoStudent = { id: string; name: string; department: string; year: number };
@@ -171,6 +174,11 @@ async function api<T>(route: string, method = 'GET', data?: unknown, token?: str
   try { result = await response.json(); } catch {}
   if (!response.ok) throw new ApiError(result?.error || 'Unable to complete request', response.status);
   return result as T;
+}
+function queryParam(url: string, key: string) {
+  const match = new RegExp('[?&]' + key + '=([^&#]*)').exec(url);
+  if (!match) return '';
+  try { return decodeURIComponent(match[1].replace(/\+/g, ' ')); } catch { return match[1]; }
 }
 function FoodPhoto({ item }: { item: MenuItem }) {
   const { styles } = useBrand();
@@ -367,6 +375,10 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
   const [bank, setBank] = useState(onlineBanks[0]);
   const [payBusy, setPayBusy] = useState(false);
   const [payError, setPayError] = useState('');
+  const [paymentConfig, setPaymentConfig] = useState<PaymentConfig>({ provider: 'demo', stripeEnabled: false, currency: 'INR', testMode: true, webhookConfigured: false });
+  const [stripeCheckout, setStripeCheckout] = useState<{ order: Order; sessionId: string; url: string } | null>(null);
+  const [stripeVerifying, setStripeVerifying] = useState(false);
+  const stripeReturnHandled = useRef(false);
   const [tab, setTab] = useState<Tab>('menu');
   const [menu, setMenu] = useState<MenuItem[]>([]);
   const [category, setCategory] = useState('All');
@@ -394,6 +406,11 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
     catch { setError('Cannot reach the canteen. Check the connection and try again.'); }
     finally { setLoading(false); }
   }, []);
+  const loadPaymentConfig = useCallback(async () => {
+    try { const config = await api<PaymentConfig>('payments/config'); setPaymentConfig(config); return config; }
+    catch { return null; }
+  }, []);
+  useEffect(() => { loadPaymentConfig(); }, [loadPaymentConfig]);
   const persistSession = useCallback((next: StudentSession | null) => {
     setSession(next);
     if (next) AsyncStorage.setItem(LAST_STUDENT_KEY, JSON.stringify(next)).catch(() => {});
@@ -638,10 +655,19 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
   }
   function openOnlinePay(orderId: string) {
     resetPayForm(); setPayOrderId(orderId); setQrOrderId(null); setTab('orders');
+    loadPaymentConfig();
   }
   function closeOnlinePay() {
-    if (payBusy) return;
+    if (payBusy || stripeVerifying) return;
     setPayOrderId(null); setPayError('');
+  }
+  function finishPaymentSuccess(updated: Order) {
+    setOrders(current => current.map(o => o.id === updated.id ? updated : o));
+    setPayOrderId(null); setPayError(''); setCartPayMode('counter'); resetPayForm();
+    setStripeCheckout(null);
+    setQrOrderId(updated.id);
+    loadSpending();
+    Alert.alert('Payment successful', 'Order #' + updated.number + ' is paid' + (updated.paymentMethod ? ' via ' + updated.paymentMethod : '') + '. Show your pickup QR to canteen staff when it is ready.');
   }
   function selectTab(next: Tab) {
     if (next === 'menu') {
@@ -695,11 +721,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
         : payMethod === 'Card' ? { method: 'Card', cardNumber, cardName: cardName.trim(), expiry: cardExpiry.trim(), cvv: cardCvv }
         : { method: 'NetBanking', bank };
       const updated = await api<Order>('orders/' + order.id + '/pay-online', 'POST', payload, sessionToken);
-      setOrders(current => current.map(o => o.id === updated.id ? updated : o));
-      setPayOrderId(null); setPayError(''); setCartPayMode('counter'); resetPayForm();
-      setQrOrderId(updated.id);
-      loadSpending();
-      Alert.alert('Payment successful', 'Order #' + updated.number + ' is paid' + (updated.paymentMethod ? ' via ' + updated.paymentMethod : '') + '. Show your pickup QR to canteen staff when it is ready.');
+      finishPaymentSuccess(updated);
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
         persistSession(null); setPayOrderId(null);
@@ -709,6 +731,54 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
       }
       setPayError(e instanceof Error ? e.message : 'Payment could not be completed.');
     } finally { setPayBusy(false); }
+  }
+  async function startStripeCheckout(order: Order) {
+    if (payBusy || stripeVerifying || !sessionToken) return;
+    setPayBusy(true); setPayError('');
+    try {
+      const result = await api<StripeStartResult>('orders/' + order.id + '/pay-online/stripe', 'POST', undefined, sessionToken);
+      if ('alreadyPaid' in result) { finishPaymentSuccess(result.order); return; }
+      stripeReturnHandled.current = false;
+      setStripeCheckout({ order, sessionId: result.sessionId, url: result.url });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        persistSession(null); setPayOrderId(null);
+        setEntry(studentId);
+        setLoginError('Your session ended. Sign in again.');
+        return;
+      }
+      setPayError(e instanceof Error ? e.message : 'Could not start Stripe Checkout.');
+    } finally { setPayBusy(false); }
+  }
+  function closeStripeCheckout() {
+    if (!stripeCheckout) return;
+    setStripeCheckout(null);
+    setPayError('Stripe Checkout was closed. Your order is still unpaid.');
+  }
+  async function handleStripeReturn(url: string, order: Order, fallbackSessionId: string) {
+    if (stripeReturnHandled.current) return;
+    stripeReturnHandled.current = true;
+    const result = queryParam(url, 'result');
+    const sessionId = queryParam(url, 'session_id') || fallbackSessionId;
+    if (result === 'cancelled' || !sessionId) {
+      setStripeCheckout(null);
+      setPayError('Stripe Checkout was cancelled. Your order is still unpaid.');
+      return;
+    }
+    setStripeCheckout(null);
+    setStripeVerifying(true); setPayError('');
+    try {
+      const updated = await api<Order>('orders/' + order.id + '/pay-online/stripe/verify', 'POST', { sessionId }, sessionToken);
+      finishPaymentSuccess(updated);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        persistSession(null); setPayOrderId(null);
+        setEntry(studentId);
+        setLoginError('Your session ended. Sign in again.');
+        return;
+      }
+      setPayError(e instanceof Error ? e.message : 'Could not confirm Stripe payment. Refresh your orders or pay at the counter.');
+    } finally { setStripeVerifying(false); }
   }
   function Stepper({ item }: { item: MenuItem }) {
     const q = cart[item.id] || 0;
@@ -796,7 +866,7 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
               </Pressable>;
             })}
           </View>
-          <Text style={styles.note}>{cartPayMode === 'online' ? 'Pay in the app after placing the order via UPI, card or net banking (demo payment — no real money is charged).' : 'Cash at billing counter · Your order goes straight to the kitchen. Pay when you arrive to collect it.'}</Text>
+          <Text style={styles.note}>{cartPayMode === 'online' ? (paymentConfig.provider === 'stripe' ? 'Pay securely after placing the order via Stripe Checkout' + (paymentConfig.testMode ? ' (test mode — no real money is charged).' : '.') : 'Pay in the app after placing the order via UPI, card or net banking (demo payment — no real money is charged).') : 'Cash at billing counter · Your order goes straight to the kitchen. Pay when you arrive to collect it.'}</Text>
         </View>
         <Action title={busy ? 'Placing order…' : cartPayMode === 'online' ? 'Place order & pay online · ' + rupees(total) : 'Place order · ' + rupees(total)} disabled={busy} onPress={placeOrder} />
         {!!addOns.length && <View style={styles.addOnsBox}>
@@ -855,44 +925,52 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
           {o.payment === 'Paid' && o.status !== 'Collected' && o.status !== 'Closed' && <Pressable accessibilityRole="button" onPress={() => setQrOrderId(current => current === o.id ? null : o.id)} style={[styles.outlineButton, styles.smallButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}><Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>{qrOrderId === o.id ? 'Hide pickup QR' : 'Show pickup QR'}</Text></Pressable>}
         </View>
         {checkingOut && <View style={styles.checkoutCard}>
-          <View style={styles.total}><Text style={styles.sectionTitle}>Pay online</Text><Text style={styles.price}>{rupees(o.total)}</Text></View>
-          <Text style={styles.note}>Order #{o.number} · Demo online payment — no real money is charged and full card details are never stored.</Text>
-          <View style={styles.segmentRow}>
-            {payMethods.map(([value, label]) => {
-              const active = payMethod === value;
-              return <Pressable key={value} accessibilityRole="button" accessibilityState={{ selected: active }} onPress={() => { setPayMethod(value); setPayError(''); }} style={[styles.segment, active && { backgroundColor: colors.forest, borderColor: colors.forest }]}>
-                <Text style={[styles.segmentText, active && { color: readableOn(colors.forest), fontWeight: '800' }]}>{label}</Text>
-              </Pressable>;
-            })}
-          </View>
-          {payMethod === 'UPI' && <>
-            <Text style={styles.label}>UPI ID</Text>
-            <TextInput value={upiId} onChangeText={setUpiId} autoCapitalize="none" autoCorrect={false} placeholder="yourname@bank" placeholderTextColor="#89988e" style={styles.input} maxLength={100} />
-            <Text style={styles.note}>Demo: try demo@campus — any valid UPI ID works.</Text>
-          </>}
-          {payMethod === 'Card' && <>
-            <Text style={styles.label}>Card number</Text>
-            <TextInput value={cardNumber} onChangeText={setCardNumber} keyboardType="number-pad" placeholder="1234 5678 9012 3456" placeholderTextColor="#89988e" style={styles.input} maxLength={19} />
-            <Text style={styles.label}>Name on card</Text>
-            <TextInput value={cardName} onChangeText={setCardName} autoCapitalize="words" placeholder="Student name" placeholderTextColor="#89988e" style={styles.input} maxLength={60} />
-            <View style={styles.dateRow}>
-              <View style={styles.flex}><Text style={styles.label}>Expiry</Text><TextInput value={cardExpiry} onChangeText={setCardExpiry} placeholder="MM/YY" placeholderTextColor="#89988e" keyboardType="numbers-and-punctuation" style={styles.input} maxLength={5} /></View>
-              <View style={styles.flex}><Text style={styles.label}>CVV</Text><TextInput value={cardCvv} onChangeText={setCardCvv} placeholder="123" placeholderTextColor="#89988e" keyboardType="number-pad" secureTextEntry style={styles.input} maxLength={4} /></View>
-            </View>
-            <Text style={styles.note}>Demo card: 4111 1111 1111 1111 · any future MM/YY · any 3-digit CVV. Only the last 4 digits are saved.</Text>
-          </>}
-          {payMethod === 'NetBanking' && <>
-            <Text style={styles.label}>Choose bank</Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
-              {onlineBanks.map(name => {
-                const active = bank === name;
-                return <Pressable key={name} accessibilityRole="button" accessibilityState={{ selected: active }} onPress={() => { setBank(name); setPayError(''); }} style={[styles.chip, active && styles.chipActive, active && { backgroundColor: colors.accent, borderColor: colors.accent }]}><Text style={[styles.chipText, active && styles.chipTextActive, active && { color: readableOn(colors.accent) }]}>{name}</Text></Pressable>;
+          <View style={styles.total}><Text style={styles.sectionTitle}>{paymentConfig.provider === 'stripe' ? 'Pay online with Stripe' : 'Pay online'}</Text><Text style={styles.price}>{rupees(o.total)}</Text></View>
+          {paymentConfig.provider === 'stripe' ? <>
+            <Text style={styles.note}>Order #{o.number} · {paymentConfig.testMode ? 'Stripe test mode — no real money is charged.' : 'Secure payment via Stripe Checkout.'} You will finish payment on Stripe's hosted checkout page; your card details never touch this app or the canteen server.</Text>
+            {!!payError && <Text style={styles.error}>{payError}</Text>}
+            <Action title={payBusy ? 'Starting Stripe Checkout…' : stripeVerifying ? 'Confirming payment…' : 'Continue to Stripe Checkout'} disabled={payBusy || stripeVerifying} onPress={() => startStripeCheckout(o)} />
+            <Pressable accessibilityRole="button" disabled={payBusy || stripeVerifying} onPress={closeOnlinePay} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}><Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Cancel</Text></Pressable>
+            {paymentConfig.testMode && <Text style={styles.note}>Stripe test card: 4242 4242 4242 4242 · any future expiry · any 3-digit CVC · any postal code.</Text>}
+          </> : <>
+            <Text style={styles.note}>Order #{o.number} · Demo online payment — no real money is charged and full card details are never stored.</Text>
+            <View style={styles.segmentRow}>
+              {payMethods.map(([value, label]) => {
+                const active = payMethod === value;
+                return <Pressable key={value} accessibilityRole="button" accessibilityState={{ selected: active }} onPress={() => { setPayMethod(value); setPayError(''); }} style={[styles.segment, active && { backgroundColor: colors.forest, borderColor: colors.forest }]}>
+                  <Text style={[styles.segmentText, active && { color: readableOn(colors.forest), fontWeight: '800' }]}>{label}</Text>
+                </Pressable>;
               })}
-            </ScrollView>
+            </View>
+            {payMethod === 'UPI' && <>
+              <Text style={styles.label}>UPI ID</Text>
+              <TextInput value={upiId} onChangeText={setUpiId} autoCapitalize="none" autoCorrect={false} placeholder="yourname@bank" placeholderTextColor="#89988e" style={styles.input} maxLength={100} />
+              <Text style={styles.note}>Demo: try demo@campus — any valid UPI ID works.</Text>
+            </>}
+            {payMethod === 'Card' && <>
+              <Text style={styles.label}>Card number</Text>
+              <TextInput value={cardNumber} onChangeText={setCardNumber} keyboardType="number-pad" placeholder="1234 5678 9012 3456" placeholderTextColor="#89988e" style={styles.input} maxLength={19} />
+              <Text style={styles.label}>Name on card</Text>
+              <TextInput value={cardName} onChangeText={setCardName} autoCapitalize="words" placeholder="Student name" placeholderTextColor="#89988e" style={styles.input} maxLength={60} />
+              <View style={styles.dateRow}>
+                <View style={styles.flex}><Text style={styles.label}>Expiry</Text><TextInput value={cardExpiry} onChangeText={setCardExpiry} placeholder="MM/YY" placeholderTextColor="#89988e" keyboardType="numbers-and-punctuation" style={styles.input} maxLength={5} /></View>
+                <View style={styles.flex}><Text style={styles.label}>CVV</Text><TextInput value={cardCvv} onChangeText={setCardCvv} placeholder="123" placeholderTextColor="#89988e" keyboardType="number-pad" secureTextEntry style={styles.input} maxLength={4} /></View>
+              </View>
+              <Text style={styles.note}>Demo card: 4111 1111 1111 1111 · any future MM/YY · any 3-digit CVV. Only the last 4 digits are saved.</Text>
+            </>}
+            {payMethod === 'NetBanking' && <>
+              <Text style={styles.label}>Choose bank</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+                {onlineBanks.map(name => {
+                  const active = bank === name;
+                  return <Pressable key={name} accessibilityRole="button" accessibilityState={{ selected: active }} onPress={() => { setBank(name); setPayError(''); }} style={[styles.chip, active && styles.chipActive, active && { backgroundColor: colors.accent, borderColor: colors.accent }]}><Text style={[styles.chipText, active && styles.chipTextActive, active && { color: readableOn(colors.accent) }]}>{name}</Text></Pressable>;
+                })}
+              </ScrollView>
+            </>}
+            {!!payError && <Text style={styles.error}>{payError}</Text>}
+            <Action title={payBusy ? 'Processing payment…' : 'Pay ' + rupees(o.total)} disabled={payBusy} onPress={() => payOnline(o)} />
+            <Pressable accessibilityRole="button" disabled={payBusy} onPress={closeOnlinePay} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}><Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Cancel</Text></Pressable>
           </>}
-          {!!payError && <Text style={styles.error}>{payError}</Text>}
-          <Action title={payBusy ? 'Processing payment…' : 'Pay ' + rupees(o.total)} disabled={payBusy} onPress={() => payOnline(o)} />
-          <Pressable accessibilityRole="button" disabled={payBusy} onPress={closeOnlinePay} style={[styles.outlineButton, { borderColor: mode === 'dark' ? '#4f5662' : '#cfd7cb' }]}><Text style={[styles.outlineButtonText, { color: mode === 'dark' ? '#f1f3f6' : colors.forest }]}>Cancel</Text></Pressable>
         </View>}
         {qrOrderId === o.id && o.payment === 'Paid' && o.status !== 'Collected' && o.status !== 'Closed' && <View style={styles.qrCard}>
           <Text style={styles.qrOrderNumber}>Order #{o.number}</Text>
@@ -1050,10 +1128,11 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
         <View style={styles.settingMeta}>
           <Text style={styles.note}>Canteen: {name}</Text>
           <Text style={styles.note}>Server: {API}</Text>
+          <Text style={styles.note}>Online payment: {paymentConfig.provider === 'stripe' ? 'Stripe Checkout' + (paymentConfig.testMode ? ' (test mode)' : '') : 'local demo'}</Text>
         </View>
         <Action title="Refresh menu & settings" onPress={async () => {
           setPrefsStatus('Refreshing…');
-          try { await Promise.all([loadMenu(), refreshBrand(), loadSpending()]); setPrefsStatus('Menu, settings and spending updated.'); }
+          try { await Promise.all([loadMenu(), refreshBrand(), loadSpending(), loadPaymentConfig()]); setPrefsStatus('Menu, settings and spending updated.'); }
           catch { setPrefsStatus('Could not reach the canteen server.'); }
         }} />
       </View>
@@ -1065,6 +1144,39 @@ function CampusApp({ prefs, setPrefs, refreshBrand, initialSession, initialEntry
       {t === 'cart' ? <CartIcon active={tab === t} /> : t === 'settings' ? <SettingsIcon active={tab === t} /> : <Text style={[styles.navGlyph, tab === t && styles.navActive]}>{['▦','','◷',''][i]}</Text>}
       <Text style={[styles.navLabel, tab === t && styles.navActive]}>{t === 'menu' ? 'Home' : t === 'cart' && count ? 'Cart (' + count + ')' : t[0].toUpperCase() + t.slice(1)}</Text>
     </Pressable>)}</View>
+    <Modal visible={!!stripeCheckout} animationType="slide" presentationStyle="pageSheet" onRequestClose={closeStripeCheckout}>
+      {stripeCheckout && <SafeAreaView style={[styles.webviewSafe, { backgroundColor: colors.bg }]}>
+        <View style={[styles.webviewHeader, { backgroundColor: colors.forest }]}>
+          <View style={styles.flex}>
+            <Text style={[styles.webviewTitle, { color: readableOn(colors.forest) }]}>Stripe Checkout</Text>
+            <Text style={[styles.webviewSub, { color: readableOn(colors.forest) }]}>Order #{stripeCheckout.order.number} · {rupees(stripeCheckout.order.total)}</Text>
+          </View>
+          <Pressable accessibilityRole="button" onPress={closeStripeCheckout} style={styles.webviewClose}><Text style={[styles.webviewCloseText, { color: readableOn(colors.forest) }]}>Close</Text></Pressable>
+        </View>
+        <WebView
+          source={{ uri: stripeCheckout.url }}
+          startInLoadingState
+          javaScriptEnabled
+          domStorageEnabled
+          onShouldStartLoadWithRequest={request => {
+            if (request.url.includes('/api/payments/stripe/return')) {
+              handleStripeReturn(request.url, stripeCheckout.order, stripeCheckout.sessionId);
+              return false;
+            }
+            return true;
+          }}
+          onNavigationStateChange={navState => {
+            if (navState.url && navState.url.includes('/api/payments/stripe/return')) handleStripeReturn(navState.url, stripeCheckout.order, stripeCheckout.sessionId);
+          }}
+          onError={() => {
+            setStripeCheckout(null);
+            setPayError('Could not load Stripe Checkout. Check the internet connection and try again.');
+          }}
+          renderLoading={() => <View style={[styles.webviewLoading, { backgroundColor: colors.bg }]}><ActivityIndicator color={mode === 'dark' ? colors.accent : colors.forest} /><Text style={styles.note}>Opening Stripe Checkout…</Text></View>}
+          renderError={() => <View style={[styles.webviewLoading, { backgroundColor: colors.bg }]}><Text style={styles.error}>Could not load Stripe Checkout. Check the internet connection and try again.</Text></View>}
+        />
+      </SafeAreaView>}
+    </Modal>
   </SafeAreaView>;
 }
 const baseStyles = StyleSheet.create({
@@ -1163,6 +1275,13 @@ const baseStyles = StyleSheet.create({
   payOnlineButton: { backgroundColor: '#183c32', borderRadius: 11, paddingVertical: 9, paddingHorizontal: 12, alignItems: 'center', justifyContent: 'center' },
   payOnlineButtonText: { fontSize: 13, fontWeight: '800' },
   checkoutCard: { backgroundColor: '#fff', borderRadius: 14, borderWidth: 1, borderColor: '#dfe4db', padding: 14, gap: 8, marginTop: 4 },
+  webviewSafe: { flex: 1 },
+  webviewHeader: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingVertical: 12 },
+  webviewTitle: { fontSize: 16, fontWeight: '800' },
+  webviewSub: { fontSize: 12, opacity: 0.85, marginTop: 2 },
+  webviewClose: { paddingHorizontal: 12, paddingVertical: 8 },
+  webviewCloseText: { fontSize: 14, fontWeight: '800' },
+  webviewLoading: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 10, padding: 24 },
   reorderLink: { fontSize: 12, fontWeight: '800', marginTop: 3 },
   total: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 },
   orderCard: { backgroundColor: '#fff', borderRadius: 16, borderWidth: 1, borderColor: '#dfe4db', padding: 16, gap: 7 },

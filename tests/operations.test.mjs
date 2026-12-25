@@ -1,16 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
 const offlineImageApi = 'http://127.0.0.1:1';
+const cleanPaymentEnv = {
+  CANTEEN_SKIP_ENV_FILE: '1',
+  STRIPE_SECRET_KEY: '',
+  STRIPE_WEBHOOK_SECRET: '',
+  STRIPE_API_BASE: '',
+  STRIPE_CURRENCY: '',
+  PUBLIC_BASE_URL: ''
+};
 async function startServer(directory, env = {}) {
   const server = spawn(process.execPath, ['server.mjs'], {
     cwd: process.cwd(),
-    env: { ...process.env, PORT: '0', CANTEEN_DATA_DIR: directory, ...env },
+    env: { ...process.env, ...cleanPaymentEnv, PORT: '0', CANTEEN_DATA_DIR: directory, ...env },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let stderr = '';
@@ -48,7 +57,7 @@ test('menu, cash payment and separate kitchen tickets', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'canteen-test-'));
   const server = spawn(process.execPath, ['server.mjs'], {
     cwd: process.cwd(),
-    env: { ...process.env, PORT: '0', CANTEEN_DATA_DIR: directory, CANTEEN_IMAGE_API: offlineImageApi },
+    env: { ...process.env, ...cleanPaymentEnv, PORT: '0', CANTEEN_DATA_DIR: directory, CANTEEN_IMAGE_API: offlineImageApi },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   try {
@@ -74,6 +83,7 @@ test('menu, cash payment and separate kitchen tickets', async () => {
     assert.equal('studentAccounts' in initial, false);
     assert.equal('studentSessions' in initial, false);
     assert.ok(initial.menu.every(i => typeof i.description === 'string' && i.description.length > 0));
+    assert.deepEqual((await call('payments/config')).result, { provider: 'demo', stripeEnabled: false, currency: 'INR', testMode: false, webhookConfigured: false });
     const settings = await call('settings', 'PUT', { name: 'Test Canteen', theme: 'pack-winter', mode: 'dark', logo: '', packs: [{ id: 'pack-winter', name: 'Winter festival', primary: '#344b75', accent: '#c9e7ff' }] });
     assert.equal(settings.status, 200);
     assert.equal((await call('settings')).result.mode, 'dark');
@@ -405,6 +415,194 @@ test('menu, cash payment and separate kitchen tickets', async () => {
   }
 });
 
+test('Stripe Checkout sandbox payments and webhook', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'canteen-test-'));
+  const stripeRequests = [];
+  const sessions = new Map();
+  let sessionCounter = 0;
+  let failNextSession = false;
+  const mockStripe = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const url = new URL(req.url, 'http://localhost');
+    stripeRequests.push({ method: req.method, path: url.pathname, query: url.search, headers: req.headers, body: raw });
+    const send = (status, data) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); };
+    if (req.headers.authorization !== 'Bearer sk_test_mock_key') return send(401, { error: { message: 'Invalid API Key provided' } });
+    if (req.method === 'POST' && url.pathname === '/v1/checkout/sessions') {
+      if (failNextSession) { failNextSession = false; return send(400, { error: { message: 'Test Stripe outage' } }); }
+      const params = new URLSearchParams(raw);
+      const session = {
+        id: `cs_test_${++sessionCounter}`,
+        object: 'checkout.session',
+        status: 'open',
+        payment_status: 'unpaid',
+        url: `https://checkout.stripe.com/c/pay/cs_test_${sessionCounter}`,
+        amount_total: Number(params.get('line_items[0][price_data][unit_amount]')),
+        currency: params.get('line_items[0][price_data][currency]'),
+        client_reference_id: params.get('client_reference_id'),
+        metadata: {
+          orderId: params.get('metadata[orderId]'),
+          studentId: params.get('metadata[studentId]')
+        },
+        payment_method_types: ['card'],
+        payment_intent: null,
+        success_url: params.get('success_url'),
+        cancel_url: params.get('cancel_url')
+      };
+      sessions.set(session.id, session);
+      return send(200, session);
+    }
+    const match = /^\/v1\/checkout\/sessions\/([^/]+)$/.exec(url.pathname);
+    if (req.method === 'GET' && match) {
+      const session = sessions.get(decodeURIComponent(match[1]));
+      if (!session) return send(404, { error: { message: 'No such checkout session' } });
+      return send(200, session);
+    }
+    send(404, { error: { message: 'Not found' } });
+  });
+  await new Promise(resolve => mockStripe.listen(0, '127.0.0.1', resolve));
+  const mockPort = mockStripe.address().port;
+  const started = await startServer(directory, {
+    CANTEEN_IMAGE_API: offlineImageApi,
+    STRIPE_SECRET_KEY: 'sk_test_mock_key',
+    STRIPE_WEBHOOK_SECRET: 'whsec_test_mock',
+    STRIPE_API_BASE: `http://127.0.0.1:${mockPort}`,
+    PUBLIC_BASE_URL: 'http://canteen.test:3001'
+  });
+  try {
+    const config = await started.call('payments/config');
+    assert.equal(config.status, 200);
+    assert.deepEqual(config.result, { provider: 'stripe', stripeEnabled: true, currency: 'INR', testMode: true, webhookConfigured: true });
+    const login = await started.call('students/login', 'POST', { studentId: 'STU1024', password: 'student123' });
+    const otherLogin = await started.call('students/login', 'POST', { studentId: 'STU1081', password: 'student123' });
+    const token = login.result.token, otherToken = otherLogin.result.token;
+    const state = (await started.call('state')).result;
+    const item = state.menu.find(i => i.kitchenId === 1);
+    const order = (await started.call('orders', 'POST', { studentId: 'STU1024', items: [{ id: item.id, quantity: 2 }] })).result;
+    assert.equal(order.payment, 'Pending');
+    assert.equal((await started.call(`orders/${order.id}/pay-online/stripe`, 'POST')).status, 401);
+    assert.equal((await started.call(`orders/${order.id}/pay-online/stripe`, 'POST', undefined, otherToken)).status, 403);
+    assert.equal((await started.call(`orders/${order.id}/pay-online`, 'POST', { method: 'UPI', upiId: 'demo@campus' }, token)).status, 400);
+    const startedSession = await started.call(`orders/${order.id}/pay-online/stripe`, 'POST', undefined, token);
+    assert.equal(startedSession.status, 200);
+    assert.equal(startedSession.result.provider, 'stripe');
+    assert.equal(startedSession.result.testMode, true);
+    assert.equal(startedSession.result.sessionId, 'cs_test_1');
+    assert.equal(startedSession.result.url, 'https://checkout.stripe.com/c/pay/cs_test_1');
+    assert.equal(JSON.stringify(startedSession.result).includes('sk_test_mock_key'), false);
+    const createRequest = stripeRequests.find(r => r.method === 'POST');
+    assert.equal(createRequest.headers.authorization, 'Bearer sk_test_mock_key');
+    const form = new URLSearchParams(createRequest.body);
+    assert.equal(form.get('mode'), 'payment');
+    assert.equal(form.get('line_items[0][price_data][currency]'), 'inr');
+    assert.equal(form.get('line_items[0][price_data][unit_amount]'), String(Math.round(order.total * 100)));
+    assert.equal(form.get('client_reference_id'), order.id);
+    assert.equal(form.get('metadata[orderId]'), order.id);
+    assert.equal(form.get('metadata[studentId]'), 'STU1024');
+    assert.equal(form.get('success_url'), 'http://canteen.test:3001/api/payments/stripe/return?session_id={CHECKOUT_SESSION_ID}&result=success');
+    assert.equal(form.get('cancel_url'), 'http://canteen.test:3001/api/payments/stripe/return?result=cancelled');
+    const returnPage = await fetch('http://127.0.0.1:' + started.port + '/api/payments/stripe/return?result=cancelled');
+    assert.equal(returnPage.status, 200);
+    assert.match(await returnPage.text(), /Payment cancelled/i);
+    const unpaidVerify = await started.call(`orders/${order.id}/pay-online/stripe/verify`, 'POST', { sessionId: 'cs_test_1' }, token);
+    assert.equal(unpaidVerify.status, 402);
+    assert.equal((await started.call(`orders/${order.id}`)).result.payment, 'Pending');
+    const session = sessions.get('cs_test_1');
+    session.status = 'complete';
+    session.payment_status = 'paid';
+    session.payment_intent = { id: 'pi_test_1', payment_method_types: ['card'], latest_charge: { payment_method_details: { type: 'card', card: { brand: 'visa', last4: '4242' } } } };
+    assert.equal((await started.call(`orders/${order.id}/pay-online/stripe/verify`, 'POST', { sessionId: 'cs_test_1' }, otherToken)).status, 403);
+    assert.equal((await started.call(`orders/${order.id}/pay-online/stripe/verify`, 'POST', { sessionId: 'cs_test_1' })).status, 401);
+    const verified = await started.call(`orders/${order.id}/pay-online/stripe/verify`, 'POST', { sessionId: 'cs_test_1' }, token);
+    assert.equal(verified.status, 200);
+    assert.equal(verified.result.payment, 'Paid');
+    assert.equal(verified.result.paymentMethod, 'Card');
+    assert.equal(verified.result.paymentChannel, 'Online');
+    assert.equal(verified.result.paymentDetail, 'Visa •••• 4242');
+    assert.equal(verified.result.transactionId, 'pi_test_1');
+    assert.equal(verified.result.paymentGateway, 'Stripe');
+    assert.ok(verified.result.paidAt);
+    const cashAfter = await started.call(`orders/${order.id}/pay`, 'POST');
+    assert.equal(cashAfter.status, 200);
+    assert.equal(cashAfter.result.transactionId, 'pi_test_1');
+    const repeatVerify = await started.call(`orders/${order.id}/pay-online/stripe/verify`, 'POST', { sessionId: 'cs_test_1' }, token);
+    assert.equal(repeatVerify.result.transactionId, 'pi_test_1');
+    const alreadyPaidStart = await started.call(`orders/${order.id}/pay-online/stripe`, 'POST', undefined, token);
+    assert.equal(alreadyPaidStart.status, 200);
+    assert.equal(alreadyPaidStart.result.alreadyPaid, true);
+    assert.equal(alreadyPaidStart.result.order.payment, 'Paid');
+    const order2 = (await started.call('orders', 'POST', { studentId: 'STU1024', items: [{ id: item.id, quantity: 1 }] })).result;
+    const started2 = await started.call(`orders/${order2.id}/pay-online/stripe`, 'POST', undefined, token);
+    assert.equal(started2.status, 200);
+    const session2 = sessions.get('cs_test_2');
+    session2.status = 'complete';
+    session2.payment_status = 'paid';
+    session2.payment_intent = { id: 'pi_test_2', payment_method_types: ['card'], latest_charge: { payment_method_details: { type: 'card', card: { brand: 'mastercard', last4: '4444' } } } };
+    const mismatchedOrder = await started.call(`orders/${order2.id}/pay-online/stripe/verify`, 'POST', { sessionId: 'cs_test_1' }, token);
+    assert.equal(mismatchedOrder.status, 400);
+    assert.match(mismatchedOrder.result.error, /does not belong/i);
+    const originalAmount = session2.amount_total;
+    session2.amount_total = originalAmount - 100;
+    const wrongAmount = await started.call(`orders/${order2.id}/pay-online/stripe/verify`, 'POST', { sessionId: 'cs_test_2' }, token);
+    assert.equal(wrongAmount.status, 400);
+    assert.match(wrongAmount.result.error, /amount/i);
+    session2.amount_total = originalAmount;
+    session2.currency = 'usd';
+    const wrongCurrency = await started.call(`orders/${order2.id}/pay-online/stripe/verify`, 'POST', { sessionId: 'cs_test_2' }, token);
+    assert.equal(wrongCurrency.status, 400);
+    assert.match(wrongCurrency.result.error, /currency/i);
+    session2.currency = 'inr';
+    assert.equal((await started.call(`orders/${order2.id}`)).result.payment, 'Pending');
+    const webhookPayload = JSON.stringify({ id: 'evt_1', type: 'checkout.session.completed', data: { object: { id: 'cs_test_2', payment_status: 'paid' } } });
+    const sign = (payload, secret = 'whsec_test_mock', timestamp = Math.floor(Date.now() / 1000)) => {
+      const signature = createHmac('sha256', secret).update(`${timestamp}.${payload}`).digest('hex');
+      return `t=${timestamp},v1=${signature}`;
+    };
+    const deliver = async (payload, signature) => {
+      const res = await fetch('http://127.0.0.1:' + started.port + '/api/stripe/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signature },
+        body: payload
+      });
+      return { status: res.status, result: await res.json() };
+    };
+    const badSignature = await deliver(webhookPayload, sign(webhookPayload, 'wrong_secret'));
+    assert.equal(badSignature.status, 400);
+    assert.match(badSignature.result.error, /signature/i);
+    const stale = await deliver(webhookPayload, sign(webhookPayload, 'whsec_test_mock', Math.floor(Date.now() / 1000) - 600));
+    assert.equal(stale.status, 400);
+    const delayedUnpaidPayload = JSON.stringify({ id: 'evt_unpaid', type: 'checkout.session.completed', data: { object: { id: 'cs_test_2', payment_status: 'unpaid' } } });
+    const unpaidWebhook = await deliver(delayedUnpaidPayload, sign(delayedUnpaidPayload));
+    assert.equal(unpaidWebhook.status, 200);
+    assert.equal(unpaidWebhook.result.settled, false);
+    assert.equal((await started.call(`orders/${order2.id}`)).result.payment, 'Pending');
+    const webhookResult = await deliver(webhookPayload, sign(webhookPayload));
+    assert.equal(webhookResult.status, 200);
+    assert.equal(webhookResult.result.settled, true);
+    const paidOrder2 = (await started.call(`orders/${order2.id}`)).result;
+    assert.equal(paidOrder2.payment, 'Paid');
+    assert.equal(paidOrder2.paymentMethod, 'Card');
+    assert.equal(paidOrder2.transactionId, 'pi_test_2');
+    assert.equal(paidOrder2.paymentDetail, 'Mastercard •••• 4444');
+    const duplicateWebhook = await deliver(webhookPayload, sign(webhookPayload));
+    assert.equal(duplicateWebhook.result.settled, false);
+    failNextSession = true;
+    const order3 = (await started.call('orders', 'POST', { studentId: 'STU1024', items: [{ id: item.id, quantity: 1 }] })).result;
+    const failedStart = await started.call(`orders/${order3.id}/pay-online/stripe`, 'POST', undefined, token);
+    assert.equal(failedStart.status, 502);
+    assert.match(failedStart.result.error, /Test Stripe outage/);
+    assert.equal(failedStart.result.error.includes('sk_test_mock_key'), false);
+    const stateText = JSON.stringify((await started.call('state')).result);
+    assert.equal(stateText.includes('sk_test_mock_key'), false);
+    assert.equal(stateText.includes('whsec_test_mock'), false);
+  } finally {
+    await started.stop();
+    await new Promise(resolve => mockStripe.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('AI menu image generation builds a prompt from name and description', async () => {
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
   let requestedUrl = '';
@@ -468,7 +666,8 @@ test('end-of-day auto-close closes leftover tickets and keeps history', async ()
     }
   }
   await writeFile(file, JSON.stringify(saved, null, 2));
-  const second = await startServer(directory, { CANTEEN_IMAGE_API: offlineImageApi });
+  const stripeClosedEnv = { STRIPE_SECRET_KEY: 'sk_test_mock_key', STRIPE_WEBHOOK_SECRET: 'whsec_test_mock', STRIPE_API_BASE: 'http://127.0.0.1:1' };
+  const second = await startServer(directory, { CANTEEN_IMAGE_API: offlineImageApi, ...stripeClosedEnv });
   try {
     const state = (await second.call('state')).result;
     for (const id of [openOrder.id, paidOrder.id]) {
@@ -487,6 +686,13 @@ test('end-of-day auto-close closes leftover tickets and keeps history', async ()
     const closedOnlinePay = await second.call(`orders/${closedOnlineOrder.id}/pay-online`, 'POST', { method: 'UPI', upiId: 'demo@campus' }, eodLogin.result.token);
     assert.equal(closedOnlinePay.status, 400);
     assert.match(closedOnlinePay.result.error, /closed/i);
+    assert.equal((await second.call('payments/config')).result.provider, 'stripe');
+    const closedStripeStart = await second.call(`orders/${closedOnlineOrder.id}/pay-online/stripe`, 'POST', undefined, eodLogin.result.token);
+    assert.equal(closedStripeStart.status, 400);
+    assert.match(closedStripeStart.result.error, /closed/i);
+    const closedStripeVerify = await second.call(`orders/${closedOnlineOrder.id}/pay-online/stripe/verify`, 'POST', { sessionId: 'cs_test_closed' }, eodLogin.result.token);
+    assert.equal(closedStripeVerify.status, 400);
+    assert.match(closedStripeVerify.result.error, /closed/i);
     assert.equal((await second.call(`orders/${openOrder.id}/items/${menuItem.id}/prepare`, 'POST')).status, 400);
     assert.equal((await second.call(`orders/${openOrder.id}/items/${menuItem.id}/collect`, 'POST')).status, 400);
     assert.equal((await second.call(`orders/${openOrder.id}/collect`, 'POST')).status, 400);

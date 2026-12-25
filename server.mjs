@@ -1,14 +1,39 @@
 import http from 'node:http';
 import { readFile, writeFile, mkdir, rename } from 'node:fs/promises';
-import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { toQR } from 'toqr';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
+if (process.env.CANTEEN_SKIP_ENV_FILE !== '1') {
+  try {
+    const envFile = await readFile(path.join(root, '.env.local'), 'utf8');
+    for (const line of envFile.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const index = trimmed.indexOf('=');
+      if (index <= 0) continue;
+      const key = trimmed.slice(0, index).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || process.env[key] !== undefined) continue;
+      let value = trimmed.slice(index + 1).trim();
+      if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+      process.env[key] = value;
+    }
+  } catch {}
+}
 const testStudents = JSON.parse(await readFile(path.join(root, 'fixtures', 'students.json'), 'utf8'));
 const dataDir = process.env.CANTEEN_DATA_DIR || path.join(root, 'data');
 const dbFile = path.join(dataDir, 'canteen.json');
+const stripeSecretKey = String(process.env.STRIPE_SECRET_KEY || '').trim();
+const stripeWebhookSecret = String(process.env.STRIPE_WEBHOOK_SECRET || '').trim();
+const stripeApiBase = String(process.env.STRIPE_API_BASE || 'https://api.stripe.com').replace(/\/+$/, '');
+const stripeCurrency = String(process.env.STRIPE_CURRENCY || 'inr').trim().toLowerCase();
+const stripeEnabled = Boolean(stripeSecretKey);
+const stripeTestMode = stripeEnabled && stripeSecretKey.startsWith('sk_test_');
+function paymentsConfig() {
+  return { provider: stripeEnabled ? 'stripe' : 'demo', stripeEnabled, currency: stripeCurrency.toUpperCase(), testMode: stripeTestMode, webhookConfigured: Boolean(stripeWebhookSecret) };
+}
 const kitchens = [
   { id: 1, name: 'South Indian', short: 'SI' },
   { id: 2, name: 'Chinese', short: 'CH' },
@@ -276,7 +301,7 @@ function collectOrder(order, staff = null) {
   stampCollected(order, order.items || [], staff, new Date().toISOString());
   return order;
 }
-function settleOrder(order, { method, channel = 'Counter', detail = '' }) {
+function settleOrder(order, { method, channel = 'Counter', detail = '', transactionId = '' }) {
   if (!order.stockReserved) {
     for (const line of order.items) { const item = db.menu.find(i => i.id === line.id && !i.archived); if (!item || item.stock < line.quantity) fail(`${line.name} is no longer available in the requested quantity.`); }
     for (const line of order.items) db.menu.find(i => i.id === line.id).stock -= line.quantity;
@@ -288,12 +313,176 @@ function settleOrder(order, { method, channel = 'Counter', detail = '' }) {
   if (!order.estimatedReadyAt) order.estimatedReadyAt = new Date(Date.now() + order.estimatedMinutes * 60000).toISOString();
   order.payment = 'Paid';
   order.paidAt = new Date().toISOString();
-  order.transactionId = (channel === 'Online' ? 'ONL-' : 'TXN-') + randomUUID();
+  order.transactionId = transactionId || ((channel === 'Online' ? 'ONL-' : 'TXN-') + randomUUID());
   order.paymentMethod = method;
   order.paymentChannel = channel;
   if (detail) order.paymentDetail = detail; else delete order.paymentDetail;
   syncOrderStatus(order);
   return order;
+}
+function stripeReturnBase(req) {
+  const configured = String(process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+  if (configured) return configured;
+  const host = String(req.headers.host || `localhost:${process.env.PORT || 3000}`);
+  return `http://${host}`;
+}
+async function stripeRequest(endpoint, { method = 'POST', params, idempotencyKey } = {}) {
+  if (!stripeEnabled) fail('Stripe is not configured on the canteen server.', 503);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  let response;
+  try {
+    const headers = { Authorization: `Bearer ${stripeSecretKey}`, Accept: 'application/json' };
+    if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+    let url = `${stripeApiBase}${endpoint}`;
+    const init = { method, headers, signal: controller.signal };
+    if (params) {
+      const encoded = new URLSearchParams();
+      for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== null) encoded.append(key, String(value));
+      if (method === 'GET') url += (url.includes('?') ? '&' : '?') + encoded.toString();
+      else { headers['Content-Type'] = 'application/x-www-form-urlencoded'; init.body = encoded.toString(); }
+    }
+    response = await fetch(url, init);
+  } catch {
+    fail('Could not reach Stripe. Check the internet connection and try again, or pay at the counter.', 502);
+  } finally {
+    clearTimeout(timeout);
+  }
+  let data = null;
+  try { data = await response.json(); } catch {}
+  if (!response.ok) {
+    const message = String(data?.error?.message || 'Stripe request failed.').slice(0, 300);
+    fail(`Stripe could not complete the request: ${message}`, 502);
+  }
+  return data;
+}
+function stripePaymentSummary(session) {
+  const paymentIntent = session?.payment_intent && typeof session.payment_intent === 'object' ? session.payment_intent : null;
+  const charge = paymentIntent?.latest_charge && typeof paymentIntent.latest_charge === 'object' ? paymentIntent.latest_charge : null;
+  const details = charge?.payment_method_details && typeof charge.payment_method_details === 'object' ? charge.payment_method_details : {};
+  const type = String(details.type || paymentIntent?.payment_method_types?.[0] || session?.payment_method_types?.[0] || '').toLowerCase();
+  let method = 'Stripe', detail = 'Stripe Checkout';
+  if (type === 'card') {
+    const brand = String(details.card?.brand || '').trim();
+    const last4 = String(details.card?.last4 || '').trim();
+    method = 'Card';
+    detail = `${brand ? brand[0].toUpperCase() + brand.slice(1) : 'Card'}${last4 ? ' •••• ' + last4 : ''}`;
+  } else if (type === 'upi') {
+    method = 'UPI'; detail = String(details.upi?.vpa || '').trim() || 'UPI via Stripe';
+  } else if (type === 'netbanking') {
+    method = 'Net Banking'; detail = String(details.netbanking?.bank || '').trim() || 'Net banking via Stripe';
+  }
+  const transactionId = String(paymentIntent?.id || (typeof session?.payment_intent === 'string' ? session.payment_intent : '') || session?.id || '');
+  return { method, detail, transactionId };
+}
+function applyStripePayment(order, session) {
+  if (order.payment === 'Paid') return order;
+  const summary = stripePaymentSummary(session);
+  settleOrder(order, { method: summary.method, channel: 'Online', detail: summary.detail, transactionId: summary.transactionId });
+  order.paymentGateway = 'Stripe';
+  return order;
+}
+async function createStripeCheckoutSession(req, order) {
+  const amount = Math.round(Number(order.total) * 100);
+  if (!Number.isSafeInteger(amount) || amount <= 0) fail('Order total is invalid for online payment.');
+  const base = stripeReturnBase(req);
+  const summary = (order.items || []).map(item => `${item.quantity} × ${item.name}`).join(', ').slice(0, 450) || 'Campus Canteen order';
+  const session = await stripeRequest('/v1/checkout/sessions', {
+    params: {
+      mode: 'payment',
+      'line_items[0][quantity]': 1,
+      'line_items[0][price_data][currency]': stripeCurrency,
+      'line_items[0][price_data][unit_amount]': amount,
+      'line_items[0][price_data][product_data][name]': `Campus Canteen order #${order.number}`,
+      'line_items[0][price_data][product_data][description]': summary,
+      success_url: `${base}/api/payments/stripe/return?session_id={CHECKOUT_SESSION_ID}&result=success`,
+      cancel_url: `${base}/api/payments/stripe/return?result=cancelled`,
+      client_reference_id: order.id,
+      'metadata[orderId]': order.id,
+      'metadata[studentId]': order.studentId,
+      'payment_intent_data[metadata][orderId]': order.id
+    }
+  });
+  if (!session?.id || !session?.url) fail('Stripe did not return a checkout page. Try again.', 502);
+  return session;
+}
+async function retrieveStripeSession(sessionId) {
+  const session = await stripeRequest(`/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'GET',
+    params: { 'expand[0]': 'payment_intent.latest_charge' }
+  });
+  if (!session?.id) fail('Stripe Checkout session not found.', 502);
+  return session;
+}
+async function verifyStripeSessionForOrder(order, studentId, sessionId) {
+  const session = await retrieveStripeSession(sessionId);
+  if (session.status === 'expired') fail('This Stripe Checkout session expired. Start payment again.');
+  if (session.payment_status !== 'paid') fail('Payment is not complete yet. Finish Stripe Checkout and try again.', 402);
+  const sessionOrderId = String(session.metadata?.orderId || session.client_reference_id || '');
+  if (sessionOrderId !== order.id) fail('This payment does not belong to this order.', 400);
+  const sessionStudentId = String(session.metadata?.studentId || '').trim().toUpperCase();
+  if (sessionStudentId && sessionStudentId !== studentId) fail('This payment belongs to another student.', 403);
+  const expectedAmount = Math.round(Number(order.total) * 100);
+  if (Number(session.amount_total) !== expectedAmount) fail('The paid amount does not match this order.', 400);
+  if (String(session.currency || '').toLowerCase() !== stripeCurrency) fail('The paid currency does not match this order.', 400);
+  return session;
+}
+async function rawBody(req, limit = 700000) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.length;
+    if (size > limit) fail('Request too large', 413);
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks);
+}
+function verifyStripeSignature(payload, header, secret, tolerance = 300) {
+  if (!header || !secret) return false;
+  let timestamp = '';
+  const signatures = [];
+  for (const part of String(header).split(',')) {
+    const item = part.trim(), index = item.indexOf('=');
+    if (index <= 0) continue;
+    const key = item.slice(0, index), value = item.slice(index + 1);
+    if (key === 't') timestamp = value;
+    else if (key === 'v1') signatures.push(value);
+  }
+  if (!/^\d+$/.test(timestamp) || !signatures.length) return false;
+  if (Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp)) > tolerance) return false;
+  const expected = createHmac('sha256', secret).update(`${timestamp}.${payload}`).digest('hex');
+  const expectedBuffer = Buffer.from(expected, 'hex');
+  return signatures.some(signature => {
+    try {
+      const actual = Buffer.from(signature, 'hex');
+      return actual.length === expectedBuffer.length && timingSafeEqual(actual, expectedBuffer);
+    } catch { return false; }
+  });
+}
+async function stripeWebhook(req) {
+  if (!stripeEnabled) fail('Stripe is not configured on the canteen server.', 503);
+  if (!stripeWebhookSecret) fail('Stripe webhook secret is not configured on the canteen server.', 503);
+  const raw = await rawBody(req);
+  if (!verifyStripeSignature(raw, req.headers['stripe-signature'], stripeWebhookSecret)) fail('Invalid Stripe webhook signature.', 400);
+  let event;
+  try { event = JSON.parse(raw.toString('utf8')); } catch { fail('Invalid webhook payload.'); }
+  const type = String(event?.type || '');
+  const object = event?.data?.object || {};
+  if (type !== 'checkout.session.completed' && type !== 'checkout.session.async_payment_succeeded') return { received: true, settled: false };
+  if (type === 'checkout.session.completed' && object.payment_status !== 'paid') return { received: true, settled: false };
+  const sessionId = String(object.id || '');
+  if (!/^cs_(test|live)_[A-Za-z0-9_]+$/.test(sessionId)) return { received: true, settled: false };
+  const session = await retrieveStripeSession(sessionId);
+  if (session.payment_status !== 'paid') return { received: true, settled: false };
+  const orderId = String(session.metadata?.orderId || session.client_reference_id || '');
+  const order = db.orders.find(o => o.id === orderId);
+  if (!order || order.payment === 'Paid') return { received: true, settled: false };
+  const expectedAmount = Math.round(Number(order.total) * 100);
+  if (Number(session.amount_total) !== expectedAmount || String(session.currency || '').toLowerCase() !== stripeCurrency) return { received: true, settled: false };
+  applyStripePayment(order, session);
+  await save();
+  return { received: true, settled: true, orderId: order.id };
 }
 function localDay(value) {
   const d = new Date(value);
@@ -365,6 +554,7 @@ async function generateMenuImage({ name, description, category }) {
 async function api(req, url) {
   await closeEndOfDayOrders();
   const parts = url.pathname.split('/').filter(Boolean);
+  if (parts[1] === 'payments' && parts[2] === 'config' && req.method === 'GET') return paymentsConfig();
   if (parts[1] === 'settings' && req.method === 'GET') return settingsView();
   if (parts[1] === 'settings' && req.method === 'PUT') {
     const data = await body(req);
@@ -624,13 +814,40 @@ async function api(req, url) {
     settleOrder(order, { method: 'Cash', channel: 'Counter' });
     await save(); return order;
   }
-  if (parts[1] === 'orders' && parts[3] === 'pay-online' && req.method === 'POST') {
+  if (parts[1] === 'orders' && parts[3] === 'pay-online' && parts[4] === 'stripe' && !parts[5] && req.method === 'POST') {
+    const auth = currentStudent(req);
+    if (!auth) fail('Student session ended. Sign in again.', 401);
+    const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
+    if (String(order.studentId || '').trim().toUpperCase() !== auth.student.id) fail('This order belongs to another student.', 403);
+    if (!stripeEnabled) fail('Stripe is not configured on the canteen server. Add STRIPE_SECRET_KEY and restart the server.', 503);
+    if (order.payment === 'Paid') return { alreadyPaid: true, order };
+    if (order.status === 'Closed') fail('This order closed at the end of the day.');
+    const session = await createStripeCheckoutSession(req, order);
+    return { provider: 'stripe', sessionId: session.id, url: session.url, orderId: order.id, testMode: stripeTestMode };
+  }
+  if (parts[1] === 'orders' && parts[3] === 'pay-online' && parts[4] === 'stripe' && parts[5] === 'verify' && req.method === 'POST') {
+    const auth = currentStudent(req);
+    if (!auth) fail('Student session ended. Sign in again.', 401);
+    const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
+    if (String(order.studentId || '').trim().toUpperCase() !== auth.student.id) fail('This order belongs to another student.', 403);
+    if (!stripeEnabled) fail('Stripe is not configured on the canteen server. Add STRIPE_SECRET_KEY and restart the server.', 503);
+    if (order.payment === 'Paid') return order;
+    if (order.status === 'Closed') fail('This order closed at the end of the day.');
+    const data = await body(req);
+    const sessionId = String(data.sessionId || '').trim();
+    if (!/^cs_(test|live)_[A-Za-z0-9_]+$/.test(sessionId)) fail('Choose a valid Stripe Checkout session.');
+    const session = await verifyStripeSessionForOrder(order, auth.student.id, sessionId);
+    applyStripePayment(order, session);
+    await save(); return order;
+  }
+  if (parts[1] === 'orders' && parts[3] === 'pay-online' && !parts[4] && req.method === 'POST') {
     const auth = currentStudent(req);
     if (!auth) fail('Student session ended. Sign in again.', 401);
     const order = db.orders.find(o => o.id === parts[2]); if (!order) fail('Order not found', 404);
     if (String(order.studentId || '').trim().toUpperCase() !== auth.student.id) fail('This order belongs to another student.', 403);
     if (order.payment === 'Paid') return order;
     if (order.status === 'Closed') fail('This order closed at the end of the day.');
+    if (stripeEnabled) fail('Pay online through Stripe Checkout in the student app.', 400);
     const data = await body(req);
     const method = String(data.method || '').trim().toLowerCase().replace(/[\s_-]/g, '');
     let paymentMethod, detail;
@@ -735,6 +952,20 @@ function receiptQr(order) {
 http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/api/payments/stripe/return' && req.method === 'GET') {
+      const cancelled = url.searchParams.get('result') === 'cancelled';
+      const title = cancelled ? 'Payment cancelled' : 'Payment received';
+      const message = cancelled ? 'No payment was taken. Return to the Canteen app to try again or pay at the counter.' : 'Return to the Canteen app to see your order status. You can close this page.';
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>body{margin:0;padding:32px;font-family:system-ui,sans-serif;background:#f5f6f1;color:#183c32;display:grid;place-items:center;min-height:80vh;text-align:center}h1{font-size:26px;margin:0 0 12px}p{margin:0;line-height:1.5;color:#54655b}</style></head><body><main><h1>${title}</h1><p>${message}</p></main></body></html>`);
+      return;
+    }
+    if (url.pathname === '/api/stripe/webhook' && req.method === 'POST') {
+      const result = await stripeWebhook(req);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(result));
+      return;
+    }
     if (url.pathname.startsWith('/api/receipt-qr/') && req.method === 'GET') {
       const order = db.orders.find(o => o.id === url.pathname.split('/').at(-1) && o.payment === 'Paid');
       if (!order) fail('Paid receipt not found', 404);
